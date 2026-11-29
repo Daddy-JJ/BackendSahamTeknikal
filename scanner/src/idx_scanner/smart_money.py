@@ -16,6 +16,8 @@ Score Mapping:
 from __future__ import annotations
 
 import re
+from datetime import date, timedelta
+from statistics import median
 from typing import Any, Dict, List, Optional
 
 
@@ -169,4 +171,146 @@ def compute_ihsg_contributors(
         "losers": losers,
         "methodology": "Estimasi kontribusi poin menggunakan bobot Market Cap × Free Float (%) dari Max Trade MCP terhadap IHSG sesi sebelumnya.",
         "constituents_weighted": len(weighted_rows),
+    }
+
+
+def build_market_breadth_summary(
+    *,
+    latest_date: str,
+    gainers: int,
+    losers: int,
+    unchanged: int,
+    total_volume: float,
+    total_turnover: float,
+    smart_money_net: float,
+    foreign_net: float,
+    eod_daily_turnovers: Dict[str, float],
+    broksum_daily_history: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Build dashboard breadth JSONB with backward-compatible core fields plus
+    relative historical comparisons (prev session, prior calendar week avg daily turnover,
+    5-day rolling foreign/smart money averages, and 15D smart money scale benchmark).
+    """
+    total_tickers = gainers + losers + unchanged
+    turnovers = {str(k): float(v) for k, v in eod_daily_turnovers.items() if str(k) <= latest_date}
+    turnovers[latest_date] = float(total_turnover)
+
+    brok_by_date: Dict[str, Dict[str, float]] = {}
+    for row in broksum_daily_history:
+        d = str(row.get("d") or row.get("date") or "").strip()
+        if not d or d > latest_date:
+            continue
+        brok_by_date[d] = {
+            "fn": float(row.get("fn") if row.get("fn") is not None else row.get("foreign_net") or 0.0),
+            "sn": float(row.get("sn") if row.get("sn") is not None else row.get("smart_money_net") or 0.0),
+        }
+    brok_by_date[latest_date] = {
+        "fn": float(foreign_net),
+        "sn": float(smart_money_net),
+    }
+
+    all_eod_dates = sorted(turnovers.keys())
+    prev_eod_dates = [d for d in all_eod_dates if d < latest_date]
+    prev_date = prev_eod_dates[-1] if prev_eod_dates else None
+
+    prev_session: Optional[Dict[str, Any]] = None
+    if prev_date:
+        prev_brok = brok_by_date.get(prev_date)
+        prev_session = {
+            "date": prev_date,
+            "total_turnover": round(turnovers[prev_date]),
+            "smart_money_net": round(prev_brok["sn"]) if prev_brok is not None else None,
+            "foreign_net": round(prev_brok["fn"]) if prev_brok is not None else None,
+        }
+
+    # Previous completed calendar week (Monday..Sunday strictly before latest_date's week)
+    prev_week: Optional[Dict[str, Any]] = None
+    try:
+        latest_dt = date.fromisoformat(latest_date)
+        cur_week_monday = latest_dt - timedelta(days=latest_dt.weekday())
+        for w in range(1, 5):
+            wk_start = cur_week_monday - timedelta(days=7 * w)
+            wk_end = wk_start + timedelta(days=6)
+            wk_s, wk_e = wk_start.isoformat(), wk_end.isoformat()
+            wk_dates = [d for d in all_eod_dates if wk_s <= d <= wk_e]
+            if wk_dates:
+                wk_sum = sum(turnovers[d] for d in wk_dates)
+                prev_week = {
+                    "start_date": wk_dates[0],
+                    "end_date": wk_dates[-1],
+                    "trading_days": len(wk_dates),
+                    "avg_daily_turnover": round(wk_sum / len(wk_dates)),
+                    "total_turnover": round(wk_sum),
+                }
+                break
+    except ValueError:
+        prev_week = None
+
+    # Rolling 5-trading-day summary (foreign flow, smart money, turnover)
+    brok_dates = sorted(brok_by_date.keys())
+    r5_dates = brok_dates[-5:]
+    rolling_5d: Optional[Dict[str, Any]] = None
+    if r5_dates:
+        r5_days = [
+            {
+                "date": d,
+                "turnover": round(turnovers.get(d, 0.0)),
+                "foreign_net": round(brok_by_date[d]["fn"]),
+                "smart_money_net": round(brok_by_date[d]["sn"]),
+            }
+            for d in r5_dates
+        ]
+        # Compute consecutive foreign streak on trailing brok_dates
+        streak = 0
+        latest_fn_sign = 1 if brok_by_date[brok_dates[-1]]["fn"] > 0 else (-1 if brok_by_date[brok_dates[-1]]["fn"] < 0 else 0)
+        if latest_fn_sign != 0:
+            for d in reversed(brok_dates):
+                val = brok_by_date[d]["fn"]
+                if (latest_fn_sign > 0 and val > 0) or (latest_fn_sign < 0 and val < 0):
+                    streak += latest_fn_sign
+                else:
+                    break
+
+        n5 = len(r5_days)
+        sum_fn5 = sum(x["foreign_net"] for x in r5_days)
+        sum_sm5 = sum(x["smart_money_net"] for x in r5_days)
+        sum_tv5 = sum(x["turnover"] for x in r5_days)
+        rolling_5d = {
+            "trading_days": n5,
+            "avg_turnover": round(sum_tv5 / n5),
+            "avg_foreign_net": round(sum_fn5 / n5),
+            "sum_foreign_net": round(sum_fn5),
+            "avg_smart_money_net": round(sum_sm5 / n5),
+            "sum_smart_money_net": round(sum_sm5),
+            "foreign_inflow_days": sum(1 for x in r5_days if x["foreign_net"] > 0),
+            "foreign_streak": streak,
+            "days": r5_days,
+        }
+
+    # Smart money magnitude benchmark over recent broksum history (up to 20 trading days)
+    bench_dates = brok_dates[-20:]
+    sm_abs_vals = [abs(brok_by_date[d]["sn"]) for d in bench_dates]
+    smart_money_benchmark: Optional[Dict[str, Any]] = None
+    if sm_abs_vals:
+        smart_money_benchmark = {
+            "window_days": len(sm_abs_vals),
+            "avg_abs_daily": round(sum(sm_abs_vals) / len(sm_abs_vals)),
+            "median_abs_daily": round(float(median(sm_abs_vals))),
+        }
+
+    return {
+        "gainers": gainers,
+        "losers": losers,
+        "unchanged": unchanged,
+        "total_tickers": total_tickers,
+        "total_volume": round(total_volume),
+        "total_turnover": round(total_turnover),
+        "ad_ratio": round(gainers / max(1, losers), 2),
+        "smart_money_net": round(smart_money_net),
+        "foreign_net": round(foreign_net),
+        "prev_session": prev_session,
+        "prev_week": prev_week,
+        "rolling_5d": rolling_5d,
+        "smart_money_benchmark": smart_money_benchmark,
     }

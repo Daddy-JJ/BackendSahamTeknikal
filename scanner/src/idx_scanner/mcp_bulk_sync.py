@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from idx_scanner.smart_money import (
+    build_market_breadth_summary,
     compute_ihsg_contributors,
     compute_smart_money_score,
     sector_to_slug,
@@ -414,6 +415,7 @@ with gzip.open('/job/input/broksum.jsonl.gz', 'rt', encoding='utf-8') as f:
 
 # Also compute 20D/10D bandar_value history for target_date alignment check
 bandar_hist = defaultdict(list)
+daily_market_totals = defaultdict(lambda: {'fn': 0.0, 'sn': 0.0})
 records = []
 # Emit full latest-date metrics for ALL tickers AND historical compact markers for signal days
 for (d, t), st in sorted(dt_stats.items()):
@@ -429,6 +431,9 @@ for (d, t), st in sorted(dt_stats.items()):
     dist_pct = round(sell_sum / turnover * 100.0, 2) if turnover > 0 else 0.0
     smart_net = round(st['f'] + st['g'])
     conc_pct = round((top_buy[0][1][0] / turnover * 100.0), 2) if top_buy and turnover > 0 else 0.0
+
+    daily_market_totals[d]['fn'] += st['f']
+    daily_market_totals[d]['sn'] += (st['f'] + st['g'])
 
     # Weighted bandar avg cost across top 3 buyers
     cost_val = sum(x[1][1] for x in top_buy)
@@ -477,8 +482,16 @@ for rec in records:
     seq = [x[1] for x in bandar_hist.get(rec['t'], [])[-10:]]
     rec['bv_ma10'] = round(sum(seq) / len(seq)) if seq else 0
 
+for d, tot in sorted(daily_market_totals.items()):
+    records.append({
+        'kind': 'daily_market',
+        'd': d,
+        'fn': round(tot['fn']),
+        'sn': round(tot['sn']),
+    })
+
 print(json.dumps({
-    'summary': {'target_date': target_date, 'latest_count': len(records)},
+    'summary': {'target_date': target_date, 'latest_count': len([r for r in records if r['kind'] == 'latest'])},
     'records': records
 }))
 """
@@ -801,10 +814,12 @@ async def run_full_sync(
         )
         vps_task = fetch_full_market_broksum_via_vps(client, mcp, start_broksum_15d, latest_date)
 
-        master_by_ticker, bars_by_ticker, (latest_broksum_rows, max_signals) = await asyncio.gather(
+        master_by_ticker, bars_by_ticker, (raw_broksum_rows, max_signals) = await asyncio.gather(
             master_task, eod_task, vps_task
         )
 
+        latest_broksum_rows = [r for r in raw_broksum_rows if r.get("kind") != "daily_market"]
+        daily_broksum_history = [r for r in raw_broksum_rows if r.get("kind") == "daily_market"]
         broksum_by_t = {str(r["t"]): r for r in latest_broksum_rows}
 
         # 1. IHSG Chart + EMA 21/50/200 + Supertrend + Pivots + Regime
@@ -1286,23 +1301,32 @@ async def run_full_sync(
         if eod_cache_rows:
             await supabase_upsert(client, "idx_eod_bars_cache", eod_cache_rows, "ticker", batch_size=50)
 
+        eod_daily_turnovers: Dict[str, float] = defaultdict(float)
+        for seq in bars_by_ticker.values():
+            for bar in seq[-45:]:
+                if bar.valid():
+                    eod_daily_turnovers[bar.date] += float(bar.trade_value or 0.0)
+
+        breadth_summary = build_market_breadth_summary(
+            latest_date=latest_date,
+            gainers=gainers,
+            losers=losers,
+            unchanged=unchanged,
+            total_volume=tot_vol,
+            total_turnover=tot_val,
+            smart_money_net=sum(float(r.get("sn") or 0) for r in latest_broksum_rows),
+            foreign_net=sum(float(r.get("fn") or 0) for r in latest_broksum_rows),
+            eod_daily_turnovers=eod_daily_turnovers,
+            broksum_daily_history=daily_broksum_history,
+        )
+
         dashboard_row = {
             "session_date": latest_date,
             "ihsg_close": ihsg_last.close,
             "ihsg_change": ihsg_chg,
             "ihsg_change_pct": ihsg_chg_pct,
             "market_regime": ihsg_regime,
-            "breadth": {
-                "gainers": gainers,
-                "losers": losers,
-                "unchanged": unchanged,
-                "total_tickers": gainers + losers + unchanged,
-                "total_volume": round(tot_vol),
-                "total_turnover": round(tot_val),
-                "ad_ratio": round(gainers / max(1, losers), 2),
-                "smart_money_net": round(sum(float(r.get("sn") or 0) for r in latest_broksum_rows)),
-                "foreign_net": round(sum(float(r.get("fn") or 0) for r in latest_broksum_rows)),
-            },
+            "breadth": breadth_summary,
             "ihsg_chart_data": ihsg_chart_data,
             "contributors": contributors,
             "sector_heatmap": sector_heatmap,

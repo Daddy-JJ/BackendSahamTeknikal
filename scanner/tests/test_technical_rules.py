@@ -3,6 +3,7 @@
 from datetime import date, timedelta
 
 from idx_scanner.smart_money import (
+    build_market_breadth_summary,
     compute_ihsg_contributors,
     compute_smart_money_score,
     sector_to_slug,
@@ -188,3 +189,51 @@ def test_only_three_core_strategies_emitted():
     emitted = detect_ticker_signals_history("CORE", bars, min_signal_date="2024-01-01")
     allowed = {"FRACTAL_BREAKOUT", "MACD_EMA200", "G_ACC"}
     assert {s["signal_type"] for s in emitted}.issubset(allowed)
+
+
+def test_build_market_breadth_summary_computes_prev_week_and_rolling_5d():
+    eod_turnovers = {
+        "2026-11-16": 10e12,
+        "2026-11-17": 8e12,
+        "2026-11-18": 10e12,
+        "2026-11-19": 7e12,
+        "2026-11-20": 7e12,  # prev week sum = 42T, avg = 8.4T
+        "2026-11-23": 10e12,
+        "2026-11-24": 11e12,
+        "2026-11-25": 7e12,
+        "2026-11-26": 7.8e12,
+        "2026-11-27": 8.25e12,
+    }
+    brok_hist = [
+        {"d": "2026-11-23", "fn": -500e9, "sn": -300e9},
+        {"d": "2026-11-24", "fn": 250e9, "sn": 500e9},
+        {"d": "2026-11-25", "fn": -10e9, "sn": -50e9},
+        {"d": "2026-11-26", "fn": 200e9, "sn": 290e9},
+        {"d": "2026-11-27", "fn": 110e9, "sn": 260e9},
+    ]
+    res = build_market_breadth_summary(
+        latest_date="2026-11-27",
+        gainers=424,
+        losers=243,
+        unchanged=278,
+        total_volume=28e9,
+        total_turnover=8.25e12,
+        smart_money_net=260e9,
+        foreign_net=110e9,
+        eod_daily_turnovers=eod_turnovers,
+        broksum_daily_history=brok_hist,
+    )
+    assert res["ad_ratio"] == 1.74
+    assert res["prev_session"]["date"] == "2026-11-26"
+    assert res["prev_session"]["total_turnover"] == round(7.8e12)
+    assert res["prev_session"]["smart_money_net"] == round(290e9)
+    assert res["prev_week"]["start_date"] == "2026-11-16"
+    assert res["prev_week"]["end_date"] == "2026-11-20"
+    assert res["prev_week"]["trading_days"] == 5
+    assert res["prev_week"]["avg_daily_turnover"] == round(8.4e12)
+    assert res["rolling_5d"]["trading_days"] == 5
+    assert res["rolling_5d"]["avg_foreign_net"] == round(50e9 / 5)
+    assert res["rolling_5d"]["foreign_inflow_days"] == 3
+    assert res["rolling_5d"]["foreign_streak"] == 2
+    assert res["smart_money_benchmark"]["window_days"] == 5
+    assert res["smart_money_benchmark"]["avg_abs_daily"] == round(280e9)
