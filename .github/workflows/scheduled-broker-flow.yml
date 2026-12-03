@@ -110,7 +110,7 @@ jobs:
 
       - name: Retain snapshot artifact
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b5404499e92b4886f43607fa02
+        uses: actions/upload-artifact@v4
         with:
           name: broker-flow-snapshot
           path: |
