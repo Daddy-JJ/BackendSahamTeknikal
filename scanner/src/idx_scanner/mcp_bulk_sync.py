@@ -82,12 +82,43 @@ def load_local_envs() -> Dict[str, str]:
 
 
 class McpClient:
-    def __init__(self, url: Optional[str] = None, token: Optional[str] = None):
+    RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
+    MAX_ATTEMPTS = 8
+
+    def __init__(
+        self,
+        url: Optional[str] = None,
+        token: Optional[str] = None,
+        max_concurrency: int = 4,
+    ):
         load_local_envs()
         self.url = url or os.getenv("MAX_TRADE_MCP_URL") or DEFAULT_MCP_URL
         self.token = (token or os.getenv("MAX_TRADE_MCP_TOKEN") or "").strip()
         if not self.token:
             raise RuntimeError("MAX_TRADE_MCP_TOKEN is not configured in environment.")
+        self.max_concurrency = max(1, int(max_concurrency))
+        self._sem_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sem: Optional[asyncio.Semaphore] = None
+        self._cooldown_until: float = 0.0
+
+    def _semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(self.max_concurrency)
+            self._sem_loop = loop
+        return self._sem
+
+    @staticmethod
+    def _retry_delay(resp: Optional[httpx.Response], attempt: int) -> float:
+        base = min(30.0, 2.0 * (2**attempt))
+        if resp is not None:
+            retry_after = (resp.headers.get("Retry-After") or "").strip()
+            if retry_after:
+                try:
+                    return max(1.0, min(60.0, float(retry_after) + 0.5))
+                except ValueError:
+                    pass
+        return base
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -110,29 +141,59 @@ class McpClient:
             "params": {"name": tool_name, "arguments": arguments},
         }
         last_exc: Optional[Exception] = None
-        for attempt in range(4):
-            try:
-                resp = await client.post(self.url, headers=self._headers(), json=payload, timeout=timeout)
-                if resp.status_code in (429, 502, 503, 504) and attempt < 3:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
-                resp.raise_for_status()
-                text = resp.text
-                if text.startswith("event:") or text.startswith("data:"):
-                    for line in text.splitlines():
-                        if line.startswith("data:"):
-                            raw = line[5:].strip()
-                            if not raw or raw == "[DONE]":
-                                continue
-                            return self._unwrap_rpc_result(tool_name, json.loads(raw))
-                return self._unwrap_rpc_result(tool_name, resp.json())
-            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-                last_exc = exc
-                status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-                if attempt < 3 and (status_code is None or status_code in (429, 502, 503, 504)):
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
-                raise
+        async with self._semaphore():
+            for attempt in range(self.MAX_ATTEMPTS):
+                cooldown_wait = self._cooldown_until - time.monotonic()
+                if cooldown_wait > 0:
+                    await asyncio.sleep(cooldown_wait)
+                try:
+                    resp = await client.post(
+                        self.url, headers=self._headers(), json=payload, timeout=timeout
+                    )
+                    if (
+                        resp.status_code in self.RETRYABLE_STATUS_CODES
+                        and attempt < self.MAX_ATTEMPTS - 1
+                    ):
+                        delay = self._retry_delay(resp, attempt)
+                        self._cooldown_until = max(
+                            self._cooldown_until, time.monotonic() + delay
+                        )
+                        logger.warning(
+                            "MCP %s returned %s (attempt %d/%d); retrying in %.1fs",
+                            tool_name,
+                            resp.status_code,
+                            attempt + 1,
+                            self.MAX_ATTEMPTS,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    resp.raise_for_status()
+                    text = resp.text
+                    if text.startswith("event:") or text.startswith("data:"):
+                        for line in text.splitlines():
+                            if line.startswith("data:"):
+                                raw = line[5:].strip()
+                                if not raw or raw == "[DONE]":
+                                    continue
+                                return self._unwrap_rpc_result(tool_name, json.loads(raw))
+                    return self._unwrap_rpc_result(tool_name, resp.json())
+                except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    last_exc = exc
+                    status_code = (
+                        exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    )
+                    if attempt < self.MAX_ATTEMPTS - 1 and (
+                        status_code is None or status_code in self.RETRYABLE_STATUS_CODES
+                    ):
+                        resp_obj = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+                        delay = self._retry_delay(resp_obj, attempt)
+                        self._cooldown_until = max(
+                            self._cooldown_until, time.monotonic() + delay
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise
         raise RuntimeError(f"MCP retries exhausted for {tool_name}: {last_exc}")
 
     @staticmethod
