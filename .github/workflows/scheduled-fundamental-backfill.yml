@@ -1,0 +1,65 @@
+name: Scheduled Daily Fundamental Backfill (Cloud, 10-Day Cycle)
+
+on:
+  schedule:
+    # 17:15 UTC = 00:15 WIB (right after Mesinsaham 100-call daily quota resets)
+    - cron: '15 17 * * *'
+
+  workflow_dispatch:
+    inputs:
+      max_calls:
+        description: 'Maximum Mesinsaham MCP calls this run (default: 90, reserves 10)'
+        required: false
+        default: '90'
+      with_cashflow:
+        description: 'Also fetch get_cash_flow (2 calls/ticker = ~45 stocks/day)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Preview next batch without calling Mesinsaham'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fundamental-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill-fundamentals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.14'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install uv==0.12.5
+          uv sync --locked --project scanner
+
+      - name: Run 10-day rolling Mesinsaham fundamental backfill
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          MCP_SERVER_URL: ${{ secrets.MCP_SERVER_URL || 'https://api.mesinsaham.id/mcp' }}
+          MCP_API_KEY: ${{ secrets.MCP_API_KEY }}
+        run: |
+          ARGS="--max-calls ${{ inputs.max_calls || '90' }} --pace 1.8"
+          if [ "${{ inputs.with_cashflow }}" = "true" ]; then
+            ARGS="$ARGS --with-cashflow"
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          PYTHONPATH=scanner/src scanner/.venv/bin/python \
+            -m idx_scanner.ingest.backfill_fundamentals_mesinsaham \
+            $ARGS
