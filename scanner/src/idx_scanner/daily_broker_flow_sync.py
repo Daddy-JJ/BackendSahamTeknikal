@@ -586,12 +586,17 @@ async def async_sync_daily_broker_flow(
                 f"Quadrant feed empty for {query_date}; aborting sync to avoid publishing fabricated data."
             )
 
+        records_count = sum(len(v) for v in quadrant_stocks.values())
+        # Never publish a partial-page turnover sum masquerading as full market turnover.
+        turnover_complete = total_classified > 0 and records_count >= total_classified
         market_summary = {
             "date": query_date,
             "quadrant_counts": q_counts,
             "total_classified": total_classified,
             "smart_money_net": round(total_smart_net),
-            "total_turnover": round(total_turnover * 2),
+            "total_turnover": round(total_turnover * 2) if turnover_complete else None,
+            "turnover_note": None if turnover_complete else "Halaman quadrant terpotong — turnover penuh tidak dihitung dari sampel.",
+            "intermediary_disclaimer": "Kode broker adalah metadata perantara/institusi, bukan identitas pemilik dana (-F/-D).",
         }
 
         # Mutually exclusive Top Accumulations vs Top Distributions with smart_money_net

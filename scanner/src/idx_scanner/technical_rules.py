@@ -42,27 +42,11 @@ class Bar:
 
 
 def round_idx_tick(price: float, direction: str = "nearest") -> float:
-    """Round price to IDX equity tick step."""
-    if price <= 0 or not isfinite(price):
-        return 0.0
-    if price < 200:
-        step = 1
-    elif price < 500:
-        step = 2
-    elif price < 2000:
-        step = 5
-    elif price < 5000:
-        step = 10
-    else:
-        step = 25
+    """Delegate to canonical shared.tick_utils.round_tick (cross-band + epsilon guarded)."""
+    from idx_scanner.shared.tick_utils import round_tick
 
-    if direction == "down":
-        return float(max(step, int(price // step) * step))
-    if direction == "up":
-        import math
-
-        return float(int(math.ceil(price / step)) * step)
-    return float(max(step, round(price / step) * step))
+    res = round_tick(price, direction=direction if direction in ("up", "down", "nearest") else "nearest")
+    return float(res) if res is not None else 0.0
 
 
 def ema_series(values: Sequence[float], period: int) -> List[float]:

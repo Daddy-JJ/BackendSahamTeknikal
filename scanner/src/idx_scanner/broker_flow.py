@@ -25,20 +25,11 @@ def calculate_bandar_average_cost(buyers: List[Dict[str, Any]]) -> float:
     total_volume_shares = 0
 
     for b in buyers:
-        val = float(
-            b.get("buyValue")
-            or b.get("buy_value")
-            or b.get("netValue")
-            or b.get("net_value")
-            or 0.0
-        )
-        vol = int(
-            b.get("buyVolume")
-            or b.get("buy_volume")
-            or b.get("netVolume")
-            or b.get("net_volume")
-            or 0
-        )
+        # Pair gross/net value strictly with its matching volume (never mix gross val / net vol!)
+        buy_val = float(b.get("buyValue") or b.get("buy_value") or 0.0)
+        buy_vol = int(b.get("buyVolume") or b.get("buy_volume") or 0)
+        net_val = float(b.get("netValue") or b.get("net_value") or 0.0)
+        net_vol = int(b.get("netVolume") or b.get("net_volume") or 0)
         avg_price = float(
             b.get("buyAvgPrice")
             or b.get("buy_avg_price")
@@ -47,12 +38,16 @@ def calculate_bandar_average_cost(buyers: List[Dict[str, Any]]) -> float:
             or 0.0
         )
 
-        if val > 0 and vol > 0:
-            total_value += val
-            total_volume_shares += vol * 100
-        elif avg_price > 0 and vol > 0:
-            total_value += avg_price * vol * 100
-            total_volume_shares += vol * 100
+        if buy_val > 0 and buy_vol > 0:
+            total_value += buy_val
+            total_volume_shares += buy_vol * 100
+        elif net_val > 0 and net_vol > 0:
+            total_value += net_val
+            total_volume_shares += net_vol * 100
+        elif avg_price > 0 and (buy_vol > 0 or net_vol > 0):
+            matched_vol = buy_vol if buy_vol > 0 else net_vol
+            total_value += avg_price * matched_vol * 100
+            total_volume_shares += matched_vol * 100
 
     if total_volume_shares > 0:
         return round(total_value / total_volume_shares, 2)
@@ -88,10 +83,20 @@ def classify_market_quadrant(price_change_pct: float, flow_net_value: float) -> 
         return "markdown_akumulasi" if flow_net_value > 0 else "markdown_distribusi"
 
 
-FOREIGN_BROKER_CODES = {"BK", "KZ", "AK", "RX", "ZP", "YU", "CS"}
-DANANTARA_GOV_BROKER_CODES = {"CC", "NI", "BB", "AZ", "LG"}
-RETAIL_BROKER_CODES = {"XL", "XC", "YP", "PD", "SQ", "KK"}
-SMART_MONEY_BROKER_CODES = FOREIGN_BROKER_CODES.union(DANANTARA_GOV_BROKER_CODES)
+from idx_scanner.shared import (
+    BUMN_BROKERS,
+    FOREIGN_BROKERS,
+    RETAIL_PROXY_BROKERS,
+    SMART_INSTITUTIONAL_BROKERS,
+)
+
+# Canonical single-source broker classifications from shared/brokers.idx.json
+# IMPORTANT: Broker codes are intermediary metadata only, NOT -F/-D beneficial owners.
+# Institutional categories strictly exclude retail-proxy overlap (YP/KK stay behavioral tags only)
+FOREIGN_BROKER_CODES = set(FOREIGN_BROKERS - RETAIL_PROXY_BROKERS)
+DANANTARA_GOV_BROKER_CODES = set(BUMN_BROKERS)
+RETAIL_BROKER_CODES = set(RETAIL_PROXY_BROKERS)
+SMART_MONEY_BROKER_CODES = set(SMART_INSTITUTIONAL_BROKERS)
 
 
 def calculate_counterparty_purity_index(

@@ -1,5 +1,6 @@
 -- Migration: Broker Flow & Bandarmology Snapshots Table
--- Project: SahamTeknikal (hcjfxbynqzsaidlwvdfx)
+-- Canonical project: SahamTeknikal-Prod (vsdfegfapxyjighkhuxb)
+-- Note: Legacy cron schedule removed by 20261128_unschedule_empty_broker_flow_cron.sql.
 
 CREATE TABLE IF NOT EXISTS public.broker_flow_snapshots (
     id BIGSERIAL PRIMARY KEY,
@@ -30,21 +31,4 @@ TO service_role
 USING (true)
 WITH CHECK (true);
 
--- pg_cron Schedule for Supabase
--- Scheduled every Monday to Friday at 18:30 WIB (11:30 UTC)
--- Runs the sync-broker-flow Edge Function to refresh EOD bandarmology data
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
-    PERFORM cron.schedule(
-      'sync-broker-flow-nightly',
-      '30 11 * * 1-5',
-      $cron$
-      SELECT net.http_post(
-        url := 'https://hcjfxbynqzsaidlwvdfx.supabase.co/functions/v1/sync-broker-flow',
-        headers := '{"Content-Type": "application/json"}'::jsonb
-      );
-      $cron$
-    );
-  END IF;
-END $$;
+-- Legacy pg_cron schedule removed to prevent clean-DB replays from targeting stale refs.
