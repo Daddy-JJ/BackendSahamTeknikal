@@ -538,7 +538,7 @@ for (d, t), st in sorted(dt_stats.items()):
     if d == target_date:
         c_val = eod_by_dt.get(t, (0.0, turnover, 0.0))[0]
         chg = chg_by_t.get(t, 0.0)
-        q = ('markup_akumulasi' if smart_net >= 0 else 'markup_distribusi') if chg >= 0 else ('markdown_akumulasi' if smart_net >= 0 else 'markdown_distribusi')
+        q = ('markup_akumulasi' if smart_net > 0 else 'markup_distribusi') if chg >= 0 else ('markdown_akumulasi' if smart_net > 0 else 'markdown_distribusi')
         records.append({
             'kind': 'latest',
             'd': d,
@@ -859,7 +859,7 @@ async def fetch_historical_broksum_for_pairs(
                 "code": code,
             },
             max_polls=90,
-            raise_on_fail=False,
+            raise_on_fail=True,
         )
         for r in recs:
             out[(str(r["d"]), str(r["t"]))] = r
@@ -906,6 +906,8 @@ async def run_full_sync(
         broksum_by_t = {str(r["t"]): r for r in latest_broksum_rows}
 
         # 1. IHSG Chart + EMA 21/50/200 + Supertrend + Pivots + Regime
+        if not ihsg_bars:
+            raise RuntimeError("IHSG EOD bars feed returned empty; aborting sync.")
         ihsg_closes = [b.close for b in ihsg_bars]
         ihsg_e21 = ema_series(ihsg_closes, 21)
         ihsg_e50 = ema_series(ihsg_closes, 50)
@@ -1022,6 +1024,7 @@ async def run_full_sync(
                 continue
             if (d, t, sig_type) in seen_keys or t not in bars_by_ticker:
                 continue
+            seen_keys.add((d, t, sig_type))
             t_bars_ms = bars_by_ticker[t]
             sl = ms.get("stopLoss")
             tp1 = ms.get("tp1")

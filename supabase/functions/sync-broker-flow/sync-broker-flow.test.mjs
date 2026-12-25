@@ -88,6 +88,23 @@ test("sync-broker-flow upserts valid snapshot and ticker_horizons payloads", asy
 
   assert.equal(res.status, 200);
   assert.equal(calls.length, 2);
-  assert.ok(calls[0].url.endsWith("/rest/v1/broker_flow_snapshots"));
-  assert.ok(calls[1].url.endsWith("/rest/v1/broker_flow_ticker_horizons"));
+  assert.ok(calls[0].url.endsWith("/rest/v1/broker_flow_snapshots?on_conflict=snapshot_date"));
+  assert.ok(
+    calls[1].url.endsWith("/rest/v1/broker_flow_ticker_horizons?on_conflict=ticker,snapshot_date")
+  );
+
+  // Invalid ticker_horizons entry must be rejected before any Supabase write.
+  const badRes = await handler(
+    new Request("https://example.supabase.co/functions/v1/sync-broker-flow", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-service-role" },
+      body: JSON.stringify({
+        snapshot_date: "2026-11-27",
+        market_summary: { date: "2026-11-27" },
+        ticker_horizons: { BBCA: null },
+      }),
+    })
+  );
+  assert.equal(badRes.status, 400);
+  assert.equal(calls.length, 2);
 });

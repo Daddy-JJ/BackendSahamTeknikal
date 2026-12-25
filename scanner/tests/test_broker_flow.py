@@ -154,7 +154,6 @@ def test_calculate_horizon_momentum():
 
 
 def test_resolve_horizon_start_dates_and_paths(tmp_path):
-    from pathlib import Path
     from idx_scanner.daily_broker_flow_sync import (
         resolve_horizon_start_dates,
         resolve_snapshot_output_paths,

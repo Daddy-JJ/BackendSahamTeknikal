@@ -68,18 +68,54 @@ export function createHandler({ env, fetchImpl = fetch }) {
           : {},
     };
 
+    // Validate ticker_horizons entries before writing snapshot so bad input cannot leave partial writes.
+    let tickerRows = [];
+    if (incomingPayload.ticker_horizons !== undefined) {
+      if (
+        !incomingPayload.ticker_horizons ||
+        typeof incomingPayload.ticker_horizons !== "object" ||
+        Array.isArray(incomingPayload.ticker_horizons)
+      ) {
+        return reply(400, {
+          error: "invalid_ticker_horizons",
+          message: "ticker_horizons must be a plain object keyed by ticker.",
+        });
+      }
+      const syncedAtIso = new Date().toISOString();
+      for (const [ticker, horizons] of Object.entries(incomingPayload.ticker_horizons)) {
+        const cleanTicker = ticker.toUpperCase().trim();
+        if (!cleanTicker || !horizons || typeof horizons !== "object" || Array.isArray(horizons)) {
+          return reply(400, {
+            error: "invalid_ticker_horizons_entry",
+            message: `Invalid horizon entry for ticker "${ticker}".`,
+          });
+        }
+        tickerRows.push({
+          ticker: cleanTicker,
+          snapshot_date: snapshotDate,
+          synced_at: syncedAtIso,
+          horizon_2d: horizons["2D"] && typeof horizons["2D"] === "object" ? horizons["2D"] : {},
+          horizon_5d: horizons["5D"] && typeof horizons["5D"] === "object" ? horizons["5D"] : {},
+          horizon_10d: horizons["10D"] && typeof horizons["10D"] === "object" ? horizons["10D"] : {},
+        });
+      }
+    }
+
     try {
-      const insertRes = await fetchImpl(`${supabaseUrl}/rest/v1/broker_flow_snapshots`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          apikey: serviceKey,
-          Authorization: `Bearer ${serviceKey}`,
-          Prefer: "resolution=merge-duplicates",
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
-      });
+      const insertRes = await fetchImpl(
+        `${supabaseUrl}/rest/v1/broker_flow_snapshots?on_conflict=snapshot_date`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            apikey: serviceKey,
+            Authorization: `Bearer ${serviceKey}`,
+            Prefer: "resolution=merge-duplicates",
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
 
       if (!insertRes.ok) {
         return reply(502, {
@@ -89,17 +125,11 @@ export function createHandler({ env, fetchImpl = fetch }) {
         });
       }
 
-      if (incomingPayload.ticker_horizons && typeof incomingPayload.ticker_horizons === "object") {
-        const tickerRows = Object.entries(incomingPayload.ticker_horizons).map(([ticker, horizons]) => ({
-          ticker: ticker.toUpperCase().trim(),
-          snapshot_date: snapshotDate,
-          horizon_2d: horizons["2D"] || {},
-          horizon_5d: horizons["5D"] || {},
-          horizon_10d: horizons["10D"] || {},
-        }));
-
-        if (tickerRows.length > 0) {
-          const tickerRes = await fetchImpl(`${supabaseUrl}/rest/v1/broker_flow_ticker_horizons`, {
+      for (let i = 0; i < tickerRows.length; i += 50) {
+        const chunk = tickerRows.slice(i, i + 50);
+        const tickerRes = await fetchImpl(
+          `${supabaseUrl}/rest/v1/broker_flow_ticker_horizons?on_conflict=ticker,snapshot_date`,
+          {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -107,16 +137,16 @@ export function createHandler({ env, fetchImpl = fetch }) {
               Authorization: `Bearer ${serviceKey}`,
               Prefer: "resolution=merge-duplicates",
             },
-            body: JSON.stringify(tickerRows),
+            body: JSON.stringify(chunk),
             signal: AbortSignal.timeout(15000),
-          });
-          if (!tickerRes.ok) {
-            return reply(502, {
-              success: false,
-              error: "supabase_horizons_upsert_failed",
-              status: tickerRes.status,
-            });
           }
+        );
+        if (!tickerRes.ok) {
+          return reply(502, {
+            success: false,
+            error: "supabase_horizons_upsert_failed",
+            status: tickerRes.status,
+          });
         }
       }
 

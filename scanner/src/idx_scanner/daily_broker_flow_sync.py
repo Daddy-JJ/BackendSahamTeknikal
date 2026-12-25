@@ -26,7 +26,10 @@ from idx_scanner.broker_flow import (
     analyze_counterparty,
     calculate_bandar_average_cost,
     calculate_bandar_gap_pct,
+    calculate_counterparty_purity_index,
+    calculate_horizon_momentum,
     classify_market_quadrant,
+    evaluate_bandar_action_verdict,
     synthesize_trade_plan,
 )
 from idx_scanner.idx_universe import IDX_UNIVERSE_955
@@ -153,6 +156,9 @@ class AsyncMaxTradeMcpClient:
                                 if not data_json or data_json == "[DONE]":
                                     continue
                                 parsed = json.loads(data_json)
+                                if "error" in parsed:
+                                    logger.debug("MCP SSE error for %s: %s", tool_name, parsed["error"])
+                                    return None
                                 result = parsed.get("result", {})
                                 content = result.get("content", [])
                                 if content and content[0].get("type") == "text":
@@ -256,6 +262,34 @@ def build_ticker_detail_record(
     cp_analysis = analyze_counterparty(top_buyers, top_sellers)
     trade_plan = synthesize_trade_plan(quadrant, close_price, cost)
 
+    # Wire tested analytical signals: Purity Index & Bandar Grade A..F
+    smart_buy_val = sum(
+        float(b.get("net_value") or 0.0)
+        for b in top_buyers
+        if str(b.get("investor_group") or "").upper() in ("FOREIGN", "GOVERNMENT")
+        and float(b.get("net_value") or 0.0) > 0
+    )
+    retail_sell_val = sum(
+        abs(float(s.get("net_value") or 0.0))
+        for s in top_sellers
+        if str(s.get("investor_group") or "").upper() == "LOCAL"
+        and float(s.get("net_value") or 0.0) < 0
+    )
+    retail_buy_val = sum(
+        float(b.get("net_value") or 0.0)
+        for b in top_buyers
+        if str(b.get("investor_group") or "").upper() == "LOCAL"
+        and float(b.get("net_value") or 0.0) > 0
+    )
+    purity_index = calculate_counterparty_purity_index(smart_buy_val, retail_sell_val)
+    is_retail_net_buyer = retail_buy_val > retail_sell_val
+    bandar_eval = evaluate_bandar_action_verdict(
+        flow_net_value=net_value,
+        gap_pct=gap_pct,
+        is_retail_net_buyer=is_retail_net_buyer,
+        quadrant=quadrant,
+    )
+
     if concentration_pct is None:
         top_buy_abs = sum(abs(float(b.get("net_value") or 0.0)) for b in top_buyers)
         top_sell_abs = sum(abs(float(s.get("net_value") or 0.0)) for s in top_sellers)
@@ -288,6 +322,10 @@ def build_ticker_detail_record(
         "why_insight": why_insight,
         "trade_plan": trade_plan,
         "top_accumulators_net_value": sum(float(b.get("net_value") or 0.0) for b in top_buyers),
+        "purity_index": purity_index,
+        "bandar_grade": bandar_eval.get("grade"),
+        "bandar_verdict": bandar_eval.get("verdict"),
+        "bandar_verdict_desc": bandar_eval.get("description"),
     }
     if foreign_net_value is not None:
         record["foreign_net_value"] = foreign_net_value
@@ -319,6 +357,7 @@ async def upsert_to_supabase(
 
     logger.info("Upserting %d rows to Supabase broker_flow_ticker_horizons...", len(rows))
     success_count = 0
+    snapshot_ok = market_snapshot_row is None
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as http_client:
@@ -328,7 +367,9 @@ async def upsert_to_supabase(
                     headers=headers,
                     json=market_snapshot_row,
                 )
-                if snap_resp.status_code not in (200, 201):
+                if snap_resp.status_code in (200, 201):
+                    snapshot_ok = True
+                else:
                     logger.warning(
                         "Supabase snapshot upsert status %s: %s",
                         snap_resp.status_code,
@@ -354,8 +395,13 @@ async def upsert_to_supabase(
                     logger.warning("Supabase batch upsert chunk error: %s", ex)
                     return False
 
-        logger.info("Successfully upserted %d/%d rows to Supabase.", success_count, len(rows))
-        return success_count > 0
+        logger.info(
+            "Successfully upserted %d/%d rows to Supabase (snapshot_ok=%s).",
+            success_count,
+            len(rows),
+            snapshot_ok,
+        )
+        return snapshot_ok and success_count == len(rows)
 
     except Exception as e:
         logger.warning("Failed to connect to Supabase: %s", e)
@@ -420,7 +466,8 @@ async def async_sync_daily_broker_flow(
     mcp_client = client or AsyncMaxTradeMcpClient(max_concurrency=min(3, max(1, concurrency)))
     now_wib = datetime.now(WIB_TZ)
     date_str = target_date or now_wib.strftime("%Y-%m-%d")
-    lookback_start = (now_wib - timedelta(days=45)).strftime("%Y-%m-%d")
+    anchor_dt = datetime.fromisoformat(target_date) if target_date else now_wib
+    lookback_start = (anchor_dt - timedelta(days=45)).strftime("%Y-%m-%d")
 
     logger.info("Starting Daily Broker Flow sync for date: %s (Concurrency: %d)", date_str, concurrency)
 
@@ -479,7 +526,10 @@ async def async_sync_daily_broker_flow(
         price_cache: Dict[str, Dict[str, Any]] = {}
         if market_snap and "records" in market_snap:
             for rec in market_snap["records"]:
-                price_cache[rec["ticker"]] = {
+                t = str(rec.get("ticker") or "").upper().strip()
+                if not t:
+                    continue
+                price_cache[t] = {
                     "close": rec.get("close"),
                     "change_percent": rec.get("changePercent", 0.0),
                     "volume": rec.get("volume", 0),
@@ -608,7 +658,7 @@ async def async_sync_daily_broker_flow(
                     FEATURED_QUADRANT_TICKERS
                     + [t["ticker"] for t in top_accumulations]
                     + [t["ticker"] for t in top_distributions]
-                    + [s["ticker"] for stocks in quadrant_stocks.values() for s in stocks[:20]]
+                    + [str(s["ticker"]).upper().strip() for stocks in quadrant_stocks.values() for s in stocks[:20] if s.get("ticker")]
                     + active_snap_tickers
                 )
             )
@@ -768,6 +818,16 @@ async def async_sync_daily_broker_flow(
                         signal_label=str(sig_label) if sig_label else None,
                     )
 
+                # Attach cross-horizon accumulation acceleration (2D vs 10D pace)
+                if all(k in horizons_map for k in ("2D", "5D", "10D")):
+                    momentum = calculate_horizon_momentum(
+                        flow_2d=float(horizons_map["2D"].get("net_value") or 0.0),
+                        flow_5d=float(horizons_map["5D"].get("net_value") or 0.0),
+                        flow_10d=float(horizons_map["10D"].get("net_value") or 0.0),
+                    )
+                    for h_rec in horizons_map.values():
+                        h_rec["horizon_momentum"] = momentum
+
                 return t, horizons_map
 
         # Launch concurrent tasks
@@ -824,8 +884,16 @@ async def async_sync_daily_broker_flow(
         }
 
         # 4. Upsert to Supabase Postgres (Cloud Storage)
-        if supabase_rows:
-            await upsert_to_supabase(supabase_rows, market_snapshot_row=market_snapshot_row)
+        if os.getenv("SUPABASE_URL") and (
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SECRET_KEY")
+        ):
+            upsert_ok = await upsert_to_supabase(supabase_rows, market_snapshot_row=market_snapshot_row)
+            if not upsert_ok:
+                raise RuntimeError(
+                    f"Supabase broker flow upsert incomplete or failed for {query_date}."
+                )
+        elif supabase_rows:
+            logger.info("Supabase credentials not configured in environment, skipping cloud DB upsert.")
 
         # 5. Dual-Tier JSON Output
         synced_at_utc = datetime.now(timezone.utc).isoformat()
@@ -859,14 +927,18 @@ async def async_sync_daily_broker_flow(
         backend_data_file, frontend_data_file = resolve_snapshot_output_paths(output_dir=output_dir)
         backend_data_file.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(backend_data_file, "w", encoding="utf-8") as f:
+        tmp_backend = backend_data_file.with_suffix(".json.tmp")
+        with open(tmp_backend, "w", encoding="utf-8") as f:
             json.dump(full_snapshot, f, indent=2)
+        os.replace(tmp_backend, backend_data_file)
         logger.info("Saved backend full snapshot (%d tickers) to: %s", len(ticker_horizons), backend_data_file)
 
         if frontend_data_file is not None:
             frontend_data_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(frontend_data_file, "w", encoding="utf-8") as f:
+            tmp_frontend = frontend_data_file.with_suffix(".json.tmp")
+            with open(tmp_frontend, "w", encoding="utf-8") as f:
                 json.dump(frontend_snapshot, f, indent=2)
+            os.replace(tmp_frontend, frontend_data_file)
             logger.info(
                 "Saved frontend lightweight bundle (%d tickers) to: %s",
                 len(frontend_horizons),

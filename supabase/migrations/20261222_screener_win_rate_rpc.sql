@@ -55,11 +55,11 @@ AS $$
     WHERE s.signal_type IN ('FRACTAL_BREAKOUT', 'MACD_EMA200', 'G_ACC')
       AND (
         p_year IS NULL
-        OR UPPER(p_year) = 'ALL'
+        OR UPPER(TRIM(p_year)) = 'ALL'
         OR (
-          p_year ~ '^[0-9]{4}$'
-          AND s.signal_date >= make_date(p_year::int, 1, 1)
-          AND s.signal_date <= make_date(p_year::int, 12, 31)
+          TRIM(p_year) ~ '^[1-9][0-9]{3}$'
+          AND s.signal_date >= make_date(TRIM(p_year)::int, 1, 1)
+          AND s.signal_date <= make_date(TRIM(p_year)::int, 12, 31)
         )
       )
       AND s.smart_money_score >= GREATEST(0, LEAST(COALESCE(p_min_score, 0), 3))

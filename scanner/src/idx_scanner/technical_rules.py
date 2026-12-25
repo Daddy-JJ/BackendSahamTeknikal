@@ -486,8 +486,8 @@ def detect_ticker_signals_history(
                 sl = lower[1] if lower is not None else None
                 if emit_allowed and sl is not None and 0 < sl < b.close:
                     risk = b.close - sl
-                    tp1 = round_idx_tick(b.close + 1.5 * risk)
-                    tp2 = round_idx_tick(b.close + 2.0 * risk)
+                    tp1 = round_idx_tick(b.close + 1.5 * risk, direction="up")
+                    tp2 = round_idx_tick(b.close + 2.0 * risk, direction="up")
                     signals.append({
                         "date": b.date,
                         "ticker": ticker,
@@ -519,8 +519,8 @@ def detect_ticker_signals_history(
             sl = swing_low_stop(bars, t, lookback=60)
             if emit_allowed and sl is not None and 0 < sl < b.close:
                 risk = b.close - sl
-                tp1 = round_idx_tick(b.close + 1.5 * risk)
-                tp2 = round_idx_tick(b.close + 2.0 * risk)
+                tp1 = round_idx_tick(b.close + 1.5 * risk, direction="up")
+                tp2 = round_idx_tick(b.close + 2.0 * risk, direction="up")
                 signals.append({
                     "date": b.date,
                     "ticker": ticker,
@@ -597,8 +597,8 @@ def detect_ticker_signals_history(
 
             if emit_allowed and sl_atr > 0 and sl_atr < b.close and (g_acc_low_base or g_acc_max):
                 risk_atr = b.close - sl_atr
-                tp1_atr = round_idx_tick(b.close + 1.5 * risk_atr)
-                tp2_atr = round_idx_tick(b.close + 2.5 * risk_atr)
+                tp1_atr = round_idx_tick(b.close + 1.5 * risk_atr, direction="up")
+                tp2_atr = round_idx_tick(b.close + 2.5 * risk_atr, direction="up")
                 signals.append({
                     "date": b.date,
                     "ticker": ticker,
@@ -629,7 +629,7 @@ def detect_ticker_signals_history(
         nearby_splits = [
             split_warning_dates[bars[s_idx].date]
             for s_idx in split_indices
-            if max(0, t_idx - 20) <= s_idx <= t_idx
+            if max(0, t_idx - 20) <= s_idx
         ]
         if nearby_splits:
             sig["rule_checklist"]["potential_split_nearby"] = True

@@ -8,7 +8,7 @@ Implements quantitative calculations for smart money tracking:
 - Actionable Trade Plan Generation
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from idx_scanner.technical_rules import round_idx_tick
 
