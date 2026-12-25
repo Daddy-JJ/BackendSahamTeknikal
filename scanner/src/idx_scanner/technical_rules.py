@@ -67,7 +67,7 @@ def round_idx_tick(price: float, direction: str = "nearest") -> float:
 
 def ema_series(values: Sequence[float], period: int) -> List[float]:
     """Recurrence EMA matching SOT indicator_definition=v1 (float64, no rounding)."""
-    if not values:
+    if not values or period <= 0:
         return []
     alpha = 2.0 / (period + 1)
     out = [float(values[0])]
@@ -315,6 +315,7 @@ def evaluate_signal_outcomes(
         stop_loss is None
         or tp1 is None
         or tp2 is None
+        or not (isfinite(entry_price) and isfinite(stop_loss) and isfinite(tp1) and isfinite(tp2))
         or stop_loss <= 0
         or not (stop_loss < entry_price < tp1 <= tp2)
     ):
@@ -369,6 +370,37 @@ def evaluate_signal_outcomes(
     }
 
 
+def normalize_bars(
+    bars: Sequence[Bar],
+    split_jump_threshold: float = 0.35,
+) -> Tuple[List[Bar], List[Dict[str, Any]]]:
+    """
+    Validate, deduplicate by date (keeping the latest valid record), sort ascending
+    chronologically, and flag potential unadjusted stock splits / extreme jumps.
+    """
+    by_date: Dict[str, Bar] = {}
+    for b in bars:
+        if not b.date or not b.valid():
+            continue
+        by_date[str(b.date)] = b
+    ordered = [by_date[d] for d in sorted(by_date)]
+
+    split_warnings: List[Dict[str, Any]] = []
+    for i in range(1, len(ordered)):
+        prev_c = ordered[i - 1].close
+        cur_c = ordered[i].close
+        if prev_c > 0 and isfinite(prev_c) and isfinite(cur_c):
+            pct = (cur_c - prev_c) / prev_c
+            if abs(pct) > split_jump_threshold:
+                split_warnings.append({
+                    "date": ordered[i].date,
+                    "prev_date": ordered[i - 1].date,
+                    "pct_change": round(pct * 100.0, 2),
+                    "kind": "potential_split_or_extreme_gap",
+                })
+    return ordered, split_warnings
+
+
 def detect_ticker_signals_history(
     ticker: str,
     bars: Sequence[Bar],
@@ -381,9 +413,13 @@ def detect_ticker_signals_history(
     - MACD_EMA200
     - G_ACC
     """
-    n = len(bars)
+    clean_bars, split_warnings = normalize_bars(bars)
+    n = len(clean_bars)
     if n < 6:
         return []
+    bars = clean_bars
+    split_warning_dates = {w["date"]: w for w in split_warnings}
+    split_indices = [i for i, x in enumerate(bars) if x.date in split_warning_dates]
 
     closes = [b.close for b in bars]
     volumes = [b.volume for b in bars]
@@ -590,6 +626,14 @@ def detect_ticker_signals_history(
     # Evaluate forward outcomes for every emitted signal using subsequent bars
     for sig in signals:
         t_idx = int(sig.pop("_bar_index"))
+        nearby_splits = [
+            split_warning_dates[bars[s_idx].date]
+            for s_idx in split_indices
+            if max(0, t_idx - 20) <= s_idx <= t_idx
+        ]
+        if nearby_splits:
+            sig["rule_checklist"]["potential_split_nearby"] = True
+            sig["rule_checklist"]["split_warning_dates"] = [w["date"] for w in nearby_splits]
         outcomes = evaluate_signal_outcomes(
             entry_price=sig["entry_price"],
             stop_loss=sig["stop_loss"],

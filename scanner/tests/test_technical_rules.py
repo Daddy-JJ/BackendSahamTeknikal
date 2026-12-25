@@ -237,3 +237,41 @@ def test_build_market_breadth_summary_computes_prev_week_and_rolling_5d():
     assert res["rolling_5d"]["foreign_streak"] == 2
     assert res["smart_money_benchmark"]["window_days"] == 5
     assert res["smart_money_benchmark"]["avg_abs_daily"] == round(280e9)
+
+
+def test_normalize_bars_dedups_sorts_filters_invalid_and_flags_split_jump():
+    from idx_scanner.technical_rules import normalize_bars
+
+    raw = [
+        Bar("2026-01-03", 100, 102, 99, 101, 1000),
+        Bar("2026-01-01", 1000, 1020, 990, 1000, 1000),
+        Bar("2026-01-02", 0, 100, 0, 0, 1000),  # invalid close=0
+        Bar("2026-01-02", float("nan"), 100, 90, 95, 1000),  # invalid NaN
+        Bar("2026-01-03", 200, 210, 195, 205, 1500),  # valid duplicate date (keeps last)
+    ]
+    cleaned, warnings = normalize_bars(raw)
+    assert [b.date for b in cleaned] == ["2026-01-01", "2026-01-03"]
+    assert cleaned[1].close == 205.0
+    assert len(warnings) == 1
+    assert warnings[0]["date"] == "2026-01-03"
+    assert warnings[0]["kind"] == "potential_split_or_extreme_gap"
+    assert warnings[0]["pct_change"] == -79.5
+
+    # Unsorted / invalid bars passed directly to detector do not crash or poison indicators
+    dirty_seq = [
+        Bar("2026-01-06", 106, 113, 102, 112, 1000),
+        Bar("2026-01-03", 101, 110, 94, 105, 1000),
+        Bar("2026-01-01", 98, 100, 95, 99, 1000),
+        Bar("2026-01-04", 105, 108, 100, 104, 1000),
+        Bar("2026-01-02", 0, 0, 0, 0, 0),  # invalid
+        Bar("2026-01-02", 99, 102, 96, 101, 1000),
+        Bar("2026-01-05", 104, 109, 98, 106, 1000),
+    ]
+    sigs = detect_ticker_signals_history("DIRTY", dirty_seq)
+    frac_sigs = [s for s in sigs if s["signal_type"] == "FRACTAL_BREAKOUT"]
+    assert len(frac_sigs) == 1
+    assert frac_sigs[0]["entry_price"] == 112.0
+
+    # Non-finite values in win-rate evaluator are cleanly excluded
+    nan_eval = evaluate_signal_outcomes(float("nan"), 95, 105, 110, [])
+    assert nan_eval["eval_tp1_status"] == "excluded"

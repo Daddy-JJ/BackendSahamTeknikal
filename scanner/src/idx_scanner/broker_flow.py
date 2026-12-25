@@ -10,6 +10,8 @@ Implements quantitative calculations for smart money tracking:
 
 from typing import Any, Dict, List, Optional
 
+from idx_scanner.technical_rules import round_idx_tick
+
 
 def calculate_bandar_average_cost(buyers: List[Dict[str, Any]]) -> float:
     """
@@ -255,10 +257,11 @@ def synthesize_trade_plan(
         }
 
     if quadrant == "markup_distribusi":
+        sl_price = int(round_idx_tick(close_price * 0.97, direction="down"))
         return {
             "action": "AVOID / SELL ON STRENGTH",
             "entry_zone": "Jangan mengejar harga (Bull Trap)",
-            "stop_loss": f"{int(round(close_price * 0.97))}",
+            "stop_loss": f"{sl_price}",
             "target_price": "Segera amankan profit bila sudah pegang",
             "rr_ratio": "-",
             "note": "Kenaikan harga tidak didukung smart money (potensi jebakan ritel).",
@@ -266,38 +269,62 @@ def synthesize_trade_plan(
 
     if quadrant == "markdown_akumulasi":
         # Serapan diam-diam saat harga turun: area entry tepat di sekitar cost bandar
-        entry_low = int(round(cost * 0.98))
-        entry_high = int(round(max(cost, close_price)))
-        sl_price = int(round(cost * 0.95))  # 5% risk below bandar cost
+        entry_low = int(round_idx_tick(cost * 0.98, direction="down"))
+        entry_high = max(entry_low, int(round_idx_tick(max(cost, close_price), direction="up")))
+        sl_price = int(round_idx_tick(cost * 0.95, direction="down"))  # 5% risk below bandar cost
         risk = entry_high - sl_price
-        tp_price = int(round(entry_high + (risk * 2.8)))  # 1 : 2.8 RR
-        rr = "1 : 2.8"
+        if risk <= 0 or entry_high <= 0:
+            return {
+                "action": "SWING BUY / ACCUMULATE",
+                "entry_zone": f"{entry_low} - {entry_high}",
+                "stop_loss": f"{sl_price}",
+                "target_price": "-",
+                "rr_ratio": "-",
+                "note": f"Weakness absorption terdeteksi. Smart money menampung di harga modal ~{int(round_idx_tick(cost))}.",
+            }
+        tp_price = int(round_idx_tick(entry_high + (risk * 2.8), direction="up"))
+        reward = tp_price - entry_high
+        risk_pct = (risk / entry_high) * 100.0
+        reward_pct = (reward / entry_high) * 100.0
+        rr = f"1 : {(reward / risk):.1f}" if reward > 0 else "-"
 
         return {
             "action": "SWING BUY / ACCUMULATE",
             "entry_zone": f"{entry_low} - {entry_high}",
-            "stop_loss": f"{sl_price} (Risk ~5.0%)",
-            "target_price": f"{tp_price} (Reward ~14.0%)",
+            "stop_loss": f"{sl_price} (Risk ~{risk_pct:.1f}%)",
+            "target_price": f"{tp_price} (Reward ~{reward_pct:.1f}%)",
             "rr_ratio": rr,
-            "note": f"Weakness absorption terdeteksi. Smart money menampung di harga modal ~{int(round(cost))}.",
+            "note": f"Weakness absorption terdeteksi. Smart money menampung di harga modal ~{int(round_idx_tick(cost))}.",
         }
 
     # quadrant == "markup_akumulasi"
     # Momentum breakout / pull-back
-    entry_low = int(round(max(cost, close_price * 0.98)))
-    entry_high = int(round(close_price * 1.01))
-    sl_price = int(round(min(cost * 0.96, close_price * 0.95)))
-    risk = max(1, entry_high - sl_price)
-    tp_price = int(round(entry_high + (risk * 3.0)))
-    rr = "1 : 3.0"
+    entry_low = int(round_idx_tick(max(cost, close_price * 0.98), direction="down"))
+    entry_high = max(entry_low, int(round_idx_tick(close_price * 1.01, direction="up")))
+    sl_price = int(round_idx_tick(min(cost * 0.96, close_price * 0.95), direction="down"))
+    risk = entry_high - sl_price
+    if risk <= 0 or entry_high <= 0:
+        return {
+            "action": "BUY ON PULLBACK",
+            "entry_zone": f"{entry_low} - {entry_high}",
+            "stop_loss": f"{sl_price}",
+            "target_price": "-",
+            "rr_ratio": "-",
+            "note": "Markup akumulasi valid. Risiko tidak valid untuk perhitungan R:R (entry <= SL).",
+        }
+    tp_price = int(round_idx_tick(entry_high + (risk * 3.0), direction="up"))
+    reward = tp_price - entry_high
+    risk_pct = (risk / entry_high) * 100.0
+    reward_pct = (reward / entry_high) * 100.0
+    rr = f"1 : {(reward / risk):.1f}" if reward > 0 else "-"
 
     streak_note = f" dengan rentetan beli asing {foreign_streak} sesi" if foreign_streak > 1 else ""
 
     return {
         "action": "BUY ON PULLBACK",
         "entry_zone": f"{entry_low} - {entry_high}",
-        "stop_loss": f"{sl_price} (Risk ~4.5%)",
-        "target_price": f"{tp_price} (Reward ~13.5%)",
+        "stop_loss": f"{sl_price} (Risk ~{risk_pct:.1f}%)",
+        "target_price": f"{tp_price} (Reward ~{reward_pct:.1f}%)",
         "rr_ratio": rr,
         "note": f"Markup akumulasi valid{streak_note}. Smart money mengawal tren naik.",
     }

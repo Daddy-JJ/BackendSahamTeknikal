@@ -55,9 +55,40 @@ def _resolve_mcp_token(explicit_token: Optional[str] = None) -> str:
 class AsyncMaxTradeMcpClient:
     """Asynchronous HTTP Client for high-throughput batching against Max Trade MCP Server."""
 
-    def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None):
+    RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
+    MAX_ATTEMPTS = 6
+
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        token: Optional[str] = None,
+        max_concurrency: int = 3,
+    ):
         self.base_url = base_url or os.getenv("MAX_TRADE_MCP_URL", DEFAULT_MCP_URL)
         self._explicit_token = token
+        self.max_concurrency = max(1, int(max_concurrency))
+        self._sem_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sem: Optional[asyncio.Semaphore] = None
+        self._cooldown_until: float = 0.0
+
+    def _semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(self.max_concurrency)
+            self._sem_loop = loop
+        return self._sem
+
+    @staticmethod
+    def _retry_delay(resp: Optional[httpx.Response], attempt: int) -> float:
+        base = min(30.0, 2.0 * (2 ** attempt))
+        if resp is not None:
+            retry_after = (resp.headers.get("Retry-After") or "").strip()
+            if retry_after:
+                try:
+                    return max(1.0, min(60.0, float(retry_after) + 0.5))
+                except ValueError:
+                    pass
+        return base
 
     def _headers(self) -> Dict[str, str]:
         resolved_token = _resolve_mcp_token(self._explicit_token)
@@ -74,7 +105,7 @@ class AsyncMaxTradeMcpClient:
         arguments: Dict[str, Any],
         timeout: float = 25.0,
     ) -> Any:
-        """Call an MCP tool asynchronously via JSON-RPC."""
+        """Call an MCP tool asynchronously via JSON-RPC with bounded concurrency and 429/5xx backoff."""
         headers = self._headers()
         payload = {
             "jsonrpc": "2.0",
@@ -86,39 +117,77 @@ class AsyncMaxTradeMcpClient:
             },
         }
 
-        try:
-            resp = await http_client.post(
-                self.base_url, headers=headers, json=payload, timeout=timeout
-            )
-            resp.raise_for_status()
+        async with self._semaphore():
+            for attempt in range(self.MAX_ATTEMPTS):
+                cooldown_wait = self._cooldown_until - time.monotonic()
+                if cooldown_wait > 0:
+                    await asyncio.sleep(cooldown_wait)
+                try:
+                    resp = await http_client.post(
+                        self.base_url, headers=headers, json=payload, timeout=timeout
+                    )
+                    if (
+                        resp.status_code in self.RETRYABLE_STATUS_CODES
+                        and attempt < self.MAX_ATTEMPTS - 1
+                    ):
+                        delay = self._retry_delay(resp, attempt)
+                        self._cooldown_until = max(
+                            self._cooldown_until, time.monotonic() + delay
+                        )
+                        logger.warning(
+                            "MCP %s returned %s (attempt %d/%d); retrying in %.1fs",
+                            tool_name,
+                            resp.status_code,
+                            attempt + 1,
+                            self.MAX_ATTEMPTS,
+                            delay,
+                        )
+                        continue
+                    resp.raise_for_status()
 
-            text = resp.text
-            if text.startswith("event:") or text.startswith("data:"):
-                for line in text.splitlines():
-                    if line.startswith("data:"):
-                        data_json = line[len("data:") :].strip()
-                        if not data_json or data_json == "[DONE]":
-                            continue
-                        parsed = json.loads(data_json)
-                        result = parsed.get("result", {})
-                        content = result.get("content", [])
-                        if content and content[0].get("type") == "text":
-                            return json.loads(content[0]["text"])
-                        return result
+                    text = resp.text
+                    if text.startswith("event:") or text.startswith("data:"):
+                        for line in text.splitlines():
+                            if line.startswith("data:"):
+                                data_json = line[len("data:") :].strip()
+                                if not data_json or data_json == "[DONE]":
+                                    continue
+                                parsed = json.loads(data_json)
+                                result = parsed.get("result", {})
+                                content = result.get("content", [])
+                                if content and content[0].get("type") == "text":
+                                    return json.loads(content[0]["text"])
+                                return result
 
-            data = resp.json()
-            if "error" in data:
-                logger.debug("MCP error for %s: %s", tool_name, data["error"])
-                return None
-            result = data.get("result", {})
-            content = result.get("content", [])
-            if content and content[0].get("type") == "text":
-                return json.loads(content[0]["text"])
-            return result
+                    data = resp.json()
+                    if "error" in data:
+                        logger.debug("MCP error for %s: %s", tool_name, data["error"])
+                        return None
+                    result = data.get("result", {})
+                    content = result.get("content", [])
+                    if content and content[0].get("type") == "text":
+                        return json.loads(content[0]["text"])
+                    return result
 
-        except Exception as e:
-            logger.debug("Error calling tool %s: %s", tool_name, e)
-            return None
+                except (httpx.TimeoutException, httpx.TransportError) as e:
+                    if attempt < self.MAX_ATTEMPTS - 1:
+                        delay = self._retry_delay(None, attempt)
+                        logger.warning(
+                            "MCP %s transient error (attempt %d/%d): %s; retrying in %.1fs",
+                            tool_name,
+                            attempt + 1,
+                            self.MAX_ATTEMPTS,
+                            e,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    logger.warning("Error calling tool %s after %d attempts: %s", tool_name, self.MAX_ATTEMPTS, e)
+                    return None
+                except Exception as e:
+                    logger.debug("Error calling tool %s: %s", tool_name, e)
+                    return None
+        return None
 
 
 class MaxTradeMcpClient:
@@ -348,7 +417,7 @@ async def async_sync_daily_broker_flow(
     Main asynchronous orchestration routine for daily broker flow sync.
     Fetches ranking, quadrant classification, market snapshot, and multi-horizon broker flows.
     """
-    mcp_client = client or AsyncMaxTradeMcpClient()
+    mcp_client = client or AsyncMaxTradeMcpClient(max_concurrency=min(3, max(1, concurrency)))
     now_wib = datetime.now(WIB_TZ)
     date_str = target_date or now_wib.strftime("%Y-%m-%d")
     lookback_start = (now_wib - timedelta(days=45)).strftime("%Y-%m-%d")
@@ -411,7 +480,7 @@ async def async_sync_daily_broker_flow(
         if market_snap and "records" in market_snap:
             for rec in market_snap["records"]:
                 price_cache[rec["ticker"]] = {
-                    "close": rec.get("close", 1000.0),
+                    "close": rec.get("close"),
                     "change_percent": rec.get("changePercent", 0.0),
                     "volume": rec.get("volume", 0),
                     "trade_value": rec.get("tradeValue", 0),
@@ -463,20 +532,16 @@ async def async_sync_daily_broker_flow(
 
         total_classified = int((quadrant_data or {}).get("totalTickers") or sum(q_counts.values()) or 0)
         if total_classified == 0:
-            q_counts = {
-                "markup_akumulasi": 111,
-                "markup_distribusi": 86,
-                "markdown_akumulasi": 142,
-                "markdown_distribusi": 287,
-            }
-            total_classified = 626
+            raise RuntimeError(
+                f"Quadrant feed empty for {query_date}; aborting sync to avoid publishing fabricated data."
+            )
 
         market_summary = {
             "date": query_date,
             "quadrant_counts": q_counts,
             "total_classified": total_classified,
-            "smart_money_net": round(total_smart_net) if total_smart_net != 0 else -87_800_000_000,
-            "total_turnover": round(total_turnover * 2) if total_turnover > 0 else 13_570_000_000_000,
+            "smart_money_net": round(total_smart_net),
+            "total_turnover": round(total_turnover * 2),
         }
 
         # Mutually exclusive Top Accumulations vs Top Distributions with smart_money_net
@@ -612,7 +677,10 @@ async def async_sync_daily_broker_flow(
                             close = item["close"]
                             change_pct = item.get("change_percent", 0.0)
                             break
-                close = close or 1000.0
+                if close is None or float(close) <= 0:
+                    logger.warning("Skipping %s: valid close price missing from snapshot/ranking.", t)
+                    return t, {}
+                close = float(close)
 
                 horizons_map = {}
                 for h_key, b_data, sel_data, sig_data, h_lbl, h_rng in [
@@ -655,19 +723,31 @@ async def async_sync_daily_broker_flow(
 
                     sig_summary = (sig_data or {}).get("summary") or {}
                     sig_components = (sig_data or {}).get("components") or {}
+                    has_foreign = sig_summary.get("foreignNetValue") is not None
+                    has_gov = sig_summary.get("governmentNetValue") is not None
                     foreign_net = float(sig_summary.get("foreignNetValue") or 0.0)
+                    gov_net = float(sig_summary.get("governmentNetValue") or 0.0)
                     sig_score = (sig_data or {}).get("score")
                     sig_label = (sig_data or {}).get("label")
                     sig_conc = sig_components.get("brokerConcentration")
 
-                    net_flow = top3_balance if top3_balance != 0 else foreign_net
+                    # Prefer genuine smart money flow (foreign + government) over top-3 broker balance.
+                    net_flow = (foreign_net + gov_net) if (has_foreign or has_gov) else top3_balance
                     if isinstance(sig_score, (int, float)) and sig_score <= -10 and foreign_net < 0:
                         net_flow = min(net_flow, foreign_net)
 
                     top_b_code = top3_buyers[0]["code"] if top3_buyers else "INST"
-                    top_b_vol = int(buyers[0].get("netVolume") or 0) if buyers else (
-                        int(round(abs(net_flow) / (close * 100))) if close > 0 else 0
+                    raw_net_vol = (
+                        sum(abs(int(b.get("netVolume") or 0)) for b in buyers[:3])
+                        - sum(abs(int(s.get("netVolume") or 0)) for s in sellers[:3])
                     )
+                    if raw_net_vol != 0 and (net_flow == 0 or (raw_net_vol > 0) == (net_flow > 0)):
+                        net_vol_lots = raw_net_vol
+                    elif net_flow != 0 and close > 0:
+                        est_lots = int(round(abs(net_flow) / (close * 100)))
+                        net_vol_lots = est_lots if net_flow > 0 else -est_lots
+                    else:
+                        net_vol_lots = raw_net_vol
 
                     horizons_map[h_key] = build_ticker_detail_record(
                         ticker=t,
@@ -677,13 +757,13 @@ async def async_sync_daily_broker_flow(
                         close_price=close,
                         change_pct=change_pct,
                         net_value=round(net_flow),
-                        net_volume_lots=top_b_vol,
+                        net_volume_lots=net_vol_lots,
                         bandar_cost=cost,
                         top_buyers=top3_buyers,
                         top_sellers=top3_sellers,
                         why_insight=f"Analisis horizon {h_key} untuk {t}. Akumulasi dipimpin broker {top_b_code} pada harga modal {cost}.",
                         concentration_pct=float(sig_conc) if sig_conc is not None else None,
-                        foreign_net_value=foreign_net if foreign_net != 0 else None,
+                        foreign_net_value=foreign_net if has_foreign else None,
                         signal_score=float(sig_score) if isinstance(sig_score, (int, float)) else None,
                         signal_label=str(sig_label) if sig_label else None,
                     )
@@ -708,7 +788,7 @@ async def async_sync_daily_broker_flow(
                     "horizon_2d": h_map.get("2D"),
                     "horizon_5d": h_map.get("5D"),
                     "horizon_10d": h_map.get("10D"),
-                    "synced_at": datetime.now().isoformat(),
+                    "synced_at": datetime.now(timezone.utc).isoformat(),
                 })
 
         quadrant_defs = [
@@ -748,9 +828,10 @@ async def async_sync_daily_broker_flow(
             await upsert_to_supabase(supabase_rows, market_snapshot_row=market_snapshot_row)
 
         # 5. Dual-Tier JSON Output
+        synced_at_utc = datetime.now(timezone.utc).isoformat()
         full_snapshot = {
             "snapshot_date": query_date,
-            "synced_at": datetime.now().isoformat(),
+            "synced_at": synced_at_utc,
             "total_tickers_indexed": len(ticker_horizons),
             "market_summary": market_summary,
             "top_accumulations": top_accumulations,
@@ -767,7 +848,7 @@ async def async_sync_daily_broker_flow(
 
         frontend_snapshot = {
             "snapshot_date": query_date,
-            "synced_at": datetime.now().isoformat(),
+            "synced_at": synced_at_utc,
             "total_tickers_indexed": len(frontend_horizons),
             "market_summary": market_summary,
             "top_accumulations": top_accumulations,

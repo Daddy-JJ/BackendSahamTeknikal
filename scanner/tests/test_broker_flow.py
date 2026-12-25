@@ -297,6 +297,121 @@ def test_build_ticker_detail_record_and_sync_pipeline(tmp_path):
     assert "smart_money_net" in res["top_distributions"][0]
     assert res["ticker_horizons"]["BBRI"]["5D"]["quadrant"] == "markdown_distribusi"
     assert res["ticker_horizons"]["BBRI"]["5D"]["concentration_pct"] == 31.2
+    assert res["ticker_horizons"]["BBRI"]["5D"]["net_value"] == -250_000_000_000
+    assert res["ticker_horizons"]["BBRI"]["5D"]["net_volume_lots"] == -810000
+    assert res["ticker_horizons"]["ASII"]["5D"]["net_value"] == 120_000_000_000
+    assert res["ticker_horizons"]["ASII"]["5D"]["net_volume_lots"] == 190000
+    assert res["synced_at"].endswith("+00:00") or res["synced_at"].endswith("Z")
     assert (tmp_path / "broker_flow_snapshot_latest.json").exists()
+
+
+def test_sync_daily_broker_flow_rejects_empty_quadrant_and_skips_missing_close(tmp_path):
+    import pytest
+    from idx_scanner.daily_broker_flow_sync import sync_daily_broker_flow
+
+    class EmptyQuadrantMcpClient:
+        async def call_tool(self, http_client, tool_name, arguments, timeout=25.0):
+            if tool_name == "get_broksum_availability":
+                return {"dates": [{"date": "2026-11-27"}]}
+            if tool_name == "get_broksum_market_quadrant":
+                return {"totalTickers": 0, "summary": {}, "records": []}
+            return {"records": []}
+
+    with pytest.raises(RuntimeError, match="Quadrant feed empty"):
+        sync_daily_broker_flow(
+            tickers=["ASII"],
+            client=EmptyQuadrantMcpClient(),
+            output_dir=tmp_path,
+        )
+    assert not (tmp_path / "broker_flow_snapshot_latest.json").exists()
+
+    class MissingCloseMcpClient:
+        async def call_tool(self, http_client, tool_name, arguments, timeout=25.0):
+            if tool_name == "get_broksum_availability":
+                return {"dates": [{"date": "2026-11-27"}]}
+            if tool_name == "get_broksum_market_quadrant":
+                return {
+                    "totalTickers": 1,
+                    "summary": {"markup_akumulasi": 1, "markup_distribusi": 0, "markdown_akumulasi": 0, "markdown_distribusi": 0},
+                    "records": [{"ticker": "NOCLOSE", "close": 0, "changePercent": 0.0, "quadrant": "markup_akumulasi", "smartMoneyNet": 0, "turnoverValue": 0}],
+                }
+            if tool_name == "get_market_snapshot":
+                return {"records": [{"ticker": "NOCLOSEKEY", "changePercent": 0.0, "volume": 100, "tradeValue": 0}]}
+            if tool_name == "get_broksum_ticker_brokers":
+                if arguments.get("sort") == "net_value_desc":
+                    return {"records": [{"code": "AK", "netSide": "BUY", "netValue": 10_000_000, "netVolume": 100, "buyAvgPrice": 500}]}
+                return {"records": []}
+            if tool_name == "get_broksum_signal":
+                return {"label": "MIXED_NEUTRAL", "score": 0, "summary": {"foreignNetValue": 0, "governmentNetValue": 0}}
+            return {"records": []}
+
+    res = sync_daily_broker_flow(
+        tickers=["NOCLOSE", "NOCLOSEKEY"],
+        client=MissingCloseMcpClient(),
+        output_dir=tmp_path,
+    )
+    assert "NOCLOSE" not in res["ticker_horizons"]
+    assert "NOCLOSEKEY" not in res["ticker_horizons"]
+    assert res["market_summary"]["smart_money_net"] == 0
+    assert res["market_summary"]["total_turnover"] == 0
+
+
+def test_synthesize_trade_plan_idx_tick_snapping_and_dynamic_rr():
+    # Big-cap tick = 25 (BBCA-like close=5550, cost=5400)
+    plan_ma = synthesize_trade_plan("markup_akumulasi", 5550.0, 5400.0)
+    e_low, e_high = [int(x.strip()) for x in plan_ma["entry_zone"].split("-")]
+    sl_val = int(plan_ma["stop_loss"].split()[0])
+    tp_val = int(plan_ma["target_price"].split()[0])
+    assert e_low % 25 == 0
+    assert e_high % 25 == 0
+    assert sl_val % 25 == 0
+    assert tp_val % 25 == 0
+    assert f"1 : {((tp_val - e_high) / (e_high - sl_val)):.1f}" == plan_ma["rr_ratio"]
+    expected_risk_pct = (e_high - sl_val) / e_high * 100.0
+    assert f"Risk ~{expected_risk_pct:.1f}%" in plan_ma["stop_loss"]
+
+    # Close above cost triggers dynamic risk/reward (not hardcoded 5.0% / 14.0%)
+    plan_da = synthesize_trade_plan("markdown_akumulasi", 2600.0, 2000.0)
+    assert "Risk ~5.0%" not in plan_da["stop_loss"]
+    assert "Reward ~14.0%" not in plan_da["target_price"]
+    e_da_high = int(plan_da["entry_zone"].split("-")[1].strip())
+    sl_da = int(plan_da["stop_loss"].split()[0])
+    tp_da = int(plan_da["target_price"].split()[0])
+    assert e_da_high % 10 == 0 and sl_da % 10 == 0 and tp_da % 10 == 0
+    assert plan_da["rr_ratio"] == f"1 : {((tp_da - e_da_high) / (e_da_high - sl_da)):.1f}"
+
+
+def test_async_mcp_client_retries_on_429(monkeypatch):
+    import asyncio
+    import httpx
+    from idx_scanner.daily_broker_flow_sync import AsyncMaxTradeMcpClient
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    class FakeHttpClient:
+        async def post(self, url, headers=None, json=None, timeout=None):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": "1"},
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(
+                200,
+                json={"result": {"content": [{"type": "text", "text": '{"ok": true}'}]}},
+                request=httpx.Request("POST", url),
+            )
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    client = AsyncMaxTradeMcpClient(base_url="https://example.test/mcp", token="tok")
+    result = asyncio.run(client.call_tool(FakeHttpClient(), "get_broksum_availability", {}))
+    assert result == {"ok": True}
+    assert attempts["count"] == 2
+    assert sleeps == [1.5]
 
 

@@ -88,3 +88,25 @@ def test_retry_delay_exponential_fallback():
     assert McpClient._retry_delay(resp_no_header, 1) == 4.0
     assert McpClient._retry_delay(resp_no_header, 4) == 30.0
     assert McpClient._retry_delay(resp_bad_header, 2) == 8.0
+
+
+def test_first_not_none_preserves_zero_and_build_bar_date_index():
+    from idx_scanner.mcp_bulk_sync import _first_not_none, build_bar_date_index
+    from idx_scanner.technical_rules import Bar
+
+    # Legitimate 0 must NOT fall through to fallback nbsa value
+    assert _first_not_none(0.0, 999_999.0) == 0.0
+    assert _first_not_none(0, -500.0) == 0.0
+    assert _first_not_none(None, 0.0, 123.0) == 0.0
+    assert _first_not_none(None, float("nan"), 42.0) == 42.0
+    assert _first_not_none(None, "bad", default=7.0) == 7.0
+
+    bars = {
+        "BBCA": [
+            Bar("2026-11-25", 5700, 5750, 5675, 5725, 1000),
+            Bar("2026-11-26", 5725, 5800, 5700, 5775, 1200),
+        ]
+    }
+    idx_map = build_bar_date_index(bars)
+    assert idx_map["BBCA"]["2026-11-25"] == 0
+    assert idx_map["BBCA"]["2026-11-26"] == 1

@@ -42,8 +42,30 @@ from idx_scanner.technical_rules import (
     compute_pivot_points,
     detect_ticker_signals_history,
     ema_series,
+    evaluate_signal_outcomes,
     supertrend_series,
 )
+
+
+def _first_not_none(*values: Any, default: float = 0.0) -> float:
+    """Return the first value that is not None and parses as a finite float (preserves legitimate 0)."""
+    import math
+
+    for v in values:
+        if v is None:
+            continue
+        try:
+            f = float(v)
+            if math.isfinite(f):
+                return f
+        except (TypeError, ValueError):
+            continue
+    return default
+
+
+def build_bar_date_index(bars_by_ticker: Dict[str, List[Bar]]) -> Dict[str, Dict[str, int]]:
+    """Build O(1) date -> bar index lookup tables per ticker."""
+    return {t: {b.date: idx for idx, b in enumerate(seq)} for t, seq in bars_by_ticker.items()}
 
 logger = logging.getLogger("mcp_bulk_sync")
 
@@ -986,6 +1008,9 @@ async def run_full_sync(
                 detect_ticker_signals_history(t, seq, broksum_by_date=bmap, min_signal_date=min_signal_date)
             )
 
+        # Precompute O(1) date -> bar index map per ticker (replaces O(Signals * Bars) .index() scan)
+        bar_idx_by_ticker = build_bar_date_index(bars_by_ticker)
+
         # Merge today's MaX Screener active G_ACC signals only (strictly 3 core strategies)
         seen_keys = {(s["date"], s["ticker"], s["signal_type"]) for s in raw_signals}
         for ms in max_signals:
@@ -997,39 +1022,62 @@ async def run_full_sync(
                 continue
             if (d, t, sig_type) in seen_keys or t not in bars_by_ticker:
                 continue
+            t_bars_ms = bars_by_ticker[t]
             sl = ms.get("stopLoss")
             tp1 = ms.get("tp1")
             tp2 = ms.get("tp2")
-            price = float(ms.get("price") or bars_by_ticker[t][-1].close)
+            price = _first_not_none(ms.get("price"), t_bars_ms[-1].close)
+            sl_f = float(sl) if sl is not None else None
+            tp1_f = float(tp1) if tp1 is not None else None
+            tp2_f = float(tp2) if tp2 is not None else None
             reg_tuple = stock_regimes.get(t, ("CONSOLIDATING", "TUNGGU BREAKOUT"))
-            risk = (price - float(sl)) if sl and price > float(sl) else None
+            risk = (price - sl_f) if sl_f is not None and price > sl_f else None
+            if d < latest_date and d in bar_idx_by_ticker[t]:
+                ms_idx = bar_idx_by_ticker[t][d]
+                ms_outcomes = evaluate_signal_outcomes(
+                    entry_price=price,
+                    stop_loss=sl_f,
+                    tp1=tp1_f,
+                    tp2=tp2_f,
+                    future_bars=t_bars_ms[ms_idx + 1 :],
+                )
+            else:
+                ms_outcomes = {
+                    "eval_tp1_status": "pending",
+                    "eval_tp2_status": "pending",
+                    "eval_up_5d_status": "pending",
+                    "eval_up_10d_status": "pending",
+                    "eval_up_latest_status": "pending",
+                }
             raw_signals.append({
                 "date": d,
                 "ticker": t,
                 "signal_type": sig_type,
                 "signal_source": "max_screener",
                 "entry_price": price,
-                "stop_loss": float(sl) if sl else None,
-                "tp1": float(tp1) if tp1 else None,
-                "tp2": float(tp2) if tp2 else None,
-                "rr_tp1": round((float(tp1) - price) / risk, 2) if risk and tp1 else None,
-                "rr_tp2": round((float(tp2) - price) / risk, 2) if risk and tp2 else None,
+                "stop_loss": sl_f,
+                "tp1": tp1_f,
+                "tp2": tp2_f,
+                "rr_tp1": round((tp1_f - price) / risk, 2) if risk and tp1_f is not None else None,
+                "rr_tp2": round((tp2_f - price) / risk, 2) if risk and tp2_f is not None else None,
                 "regime": reg_tuple[0],
                 "regime_action": reg_tuple[1],
-                "rule_checklist": {"max_score": ms.get("score"), "rvol": ms.get("rvol"), "rsi": ms.get("rsi")},
+                "rule_checklist": {
+                    "max_score": ms.get("score"),
+                    "rvol": ms.get("rvol"),
+                    "rsi": ms.get("rsi"),
+                    "eval_mode": "forward_evaluated" if d < latest_date and d in bar_idx_by_ticker[t] else "pending_live",
+                },
                 "notes": str(ms.get("logicNotes") or ""),
-                "eval_tp1_status": "pending",
-                "eval_tp2_status": "pending",
-                "eval_up_5d_status": "pending",
-                "eval_up_10d_status": "pending",
-                "eval_up_latest_status": "pending",
+                **ms_outcomes,
                 "evaluated_until_date": latest_date,
             })
 
         # Enrich LATEST_DATE signals with exact real-time MCP get_broksum_signal confidence
         # AND enrich historical signal pairs via VPS broksum lookup so Smart Money 3/3 filter works historically!
         latest_signal_tickers = sorted({s["ticker"] for s in raw_signals if s["date"] == latest_date})
-        hist_pairs = [(s["date"], s["ticker"]) for s in raw_signals if s["date"] != latest_date and s["date"] >= "2025-12-01"]
+        hist_cutoff = min_signal_date or (date.fromisoformat(latest_date) - timedelta(days=180)).isoformat()
+        hist_pairs = [(s["date"], s["ticker"]) for s in raw_signals if s["date"] != latest_date and s["date"] >= hist_cutoff]
         live_enrichment, hist_broksum_map = await asyncio.gather(
             enrich_candidates_with_live_broksum_signals(client, mcp, latest_signal_tickers, latest_date),
             fetch_historical_broksum_for_pairs(client, mcp, hist_pairs),
@@ -1051,18 +1099,18 @@ async def run_full_sync(
                 summ = live_sig.get("summary") or {}
                 conf = float(live_sig["confidence"])
                 lbl = live_sig.get("label")
-                f_net = float(summ.get("foreignNetValue") or b_vps.get("fn") or 0.0)
-                s_net = float(b_vps.get("sn") or f_net)
+                f_net = _first_not_none(summ.get("foreignNetValue"), b_vps.get("fn"), default=0.0)
+                s_net = _first_not_none(b_vps.get("sn"), f_net, default=0.0)
                 b_val = live_sig.get("bandar_value")
                 b_ma10 = live_sig.get("bandar_value_ma10")
-                b_cost = live_sig.get("bandar_avg_cost") or b_vps.get("bc")
+                b_cost = live_sig.get("bandar_avg_cost") if live_sig.get("bandar_avg_cost") is not None else b_vps.get("bc")
                 acc_share = ev.get("accumulationSharePct")
                 dist_share = ev.get("distributionSharePct")
             elif s["date"] == latest_date:
                 conf = float(b_vps.get("conf") or 0.0)
                 lbl = b_vps.get("lbl")
-                f_net = float(b_vps.get("fn") or 0.0)
-                s_net = float(b_vps.get("sn") or 0.0)
+                f_net = _first_not_none(b_vps.get("fn"), default=0.0)
+                s_net = _first_not_none(b_vps.get("sn"), default=0.0)
                 b_val = b_vps.get("bv")
                 b_ma10 = b_vps.get("bv_ma10")
                 b_cost = b_vps.get("bc")
@@ -1071,13 +1119,14 @@ async def run_full_sync(
             elif b_hist:
                 conf = float(b_hist.get("conf") or 0.0)
                 lbl = b_hist.get("lbl")
-                f_net = float(b_hist.get("fn") or 0.0)
-                s_net = float(b_hist.get("sn") or 0.0)
+                f_net = _first_not_none(b_hist.get("fn"), default=0.0)
+                s_net = _first_not_none(b_hist.get("sn"), default=0.0)
                 b_val = b_hist.get("bv")
-                b_ma10 = None
+                b_ma10 = b_hist.get("bv_ma10")
                 b_cost = b_hist.get("bc")
                 acc_share = b_hist.get("acc")
                 dist_share = b_hist.get("dist")
+                s["rule_checklist"]["ma10_status"] = "available" if b_ma10 is not None else "unavailable_hist"
             else:
                 conf = 0.0
                 lbl = None
@@ -1090,11 +1139,11 @@ async def run_full_sync(
                 dist_share = None
 
             t_bars = bars_by_ticker[t]
-            cur_bar = next((x for x in t_bars if x.date == s["date"]), t_bars[-1])
-            idx_cur = t_bars.index(cur_bar)
+            idx_cur = bar_idx_by_ticker[t].get(s["date"], len(t_bars) - 1)
+            cur_bar = t_bars[idx_cur]
             prv_bar = t_bars[idx_cur - 1] if idx_cur > 0 else cur_bar
             chg_pct = ((cur_bar.close - prv_bar.close) / prv_bar.close * 100.0) if prv_bar.close > 0 else 0.0
-            if s["date"] != latest_date and f_net == 0.0 and not b_hist:
+            if s["date"] != latest_date and not b_hist:
                 f_net = cur_bar.nbsa
                 s_net = cur_bar.nbsa
 
@@ -1210,9 +1259,9 @@ async def run_full_sync(
                 broksum_label=b_vps.get("lbl"),
                 accumulation_share_pct=b_vps.get("acc"),
                 distribution_share_pct=b_vps.get("dist"),
-                foreign_net_value=b_vps.get("fn") or s_rec.get("nbsa"),
+                foreign_net_value=_first_not_none(b_vps.get("fn"), s_rec.get("nbsa"), default=0.0),
                 price_change_pct=float(s_rec["changePercent"]),
-                smart_money_net=float(b_vps.get("sn") or 0),
+                smart_money_net=_first_not_none(b_vps.get("sn"), default=0.0),
                 bandar_value=b_vps.get("bv"),
                 bandar_value_ma10=b_vps.get("bv_ma10"),
                 close_price=float(s_rec["close"]),
@@ -1227,8 +1276,8 @@ async def run_full_sync(
                 "turnover": round(float(s_rec["tradeValue"])),
                 "market_cap": meta.get("market_cap"),
                 "free_float_pct": meta.get("free_float_pct"),
-                "smart_money_net": round(float(b_vps.get("sn") or 0)),
-                "foreign_net": round(float(b_vps.get("fn") or s_rec.get("nbsa") or 0)),
+                "smart_money_net": round(_first_not_none(b_vps.get("sn"), default=0.0)),
+                "foreign_net": round(_first_not_none(b_vps.get("fn"), s_rec.get("nbsa"), default=0.0)),
                 "quadrant": b_vps.get("q") or "neutral",
                 "regime": reg_tuple[0],
                 "regime_action": reg_tuple[1],
@@ -1255,8 +1304,9 @@ async def run_full_sync(
             tot_mcap = sum(float(x["market_cap"] or 0) for x in sec_stocks)
 
             equal_chg = sum(x["change_pct"] for x in sec_stocks) / max(1, len(sec_stocks))
-            w_num = sum(x["change_pct"] * float(x["market_cap"] or 1e9) for x in sec_stocks)
-            w_den = sum(float(x["market_cap"] or 1e9) for x in sec_stocks)
+            capped_stocks = [x for x in sec_stocks if x["market_cap"] is not None and float(x["market_cap"]) > 0]
+            w_num = sum(x["change_pct"] * float(x["market_cap"]) for x in capped_stocks)
+            w_den = sum(float(x["market_cap"]) for x in capped_stocks)
             weighted_chg = (w_num / w_den) if w_den > 0 else equal_chg
 
             top_gainer = max(sec_stocks, key=lambda x: x["change_pct"])
