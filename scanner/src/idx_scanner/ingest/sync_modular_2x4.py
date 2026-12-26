@@ -449,19 +449,7 @@ def sync_modular_tables(
                 latest_date = _clean_date(row.get("latest_date"))
                 if not bars or not latest_date:
                     continue
-                norm_bars = [
-                    {
-                        "date": b.get("date") or b.get("d"),
-                        "open": b.get("open") or b.get("o"),
-                        "high": b.get("high") or b.get("h"),
-                        "low": b.get("low") or b.get("l"),
-                        "close": b.get("close") or b.get("c"),
-                        "volume": b.get("volume") or b.get("v"),
-                        "tradeValue": b.get("tradeValue") or b.get("val"),
-                    }
-                    for b in bars
-                    if isinstance(b, dict)
-                ]
+                norm_bars = [nb for b in bars if (nb := normalize_eod_bar(b)) is not None]
                 for horizon in ("trading", "investasi"):
                     tek_out = evaluate_teknikal_pillar(norm_bars, horizon=horizon, as_of_date=latest_date)
                     verdict_rows.append(
@@ -540,12 +528,188 @@ def sync_modular_tables(
     return counts
 
 
+def normalize_eod_bar(b: Any) -> dict[str, Any] | None:
+    """Decode compact 8-element EOD tuple [date, o, h, l, c, vol, val, freq] or dict."""
+    if isinstance(b, dict):
+        return {
+            "date": b.get("date") or b.get("d"),
+            "open": b.get("open") if b.get("open") is not None else b.get("o"),
+            "high": b.get("high") if b.get("high") is not None else b.get("h"),
+            "low": b.get("low") if b.get("low") is not None else b.get("l"),
+            "close": b.get("close") if b.get("close") is not None else b.get("c"),
+            "volume": b.get("volume") if b.get("volume") is not None else b.get("v"),
+            "tradeValue": b.get("tradeValue") if b.get("tradeValue") is not None else b.get("val"),
+        }
+    if isinstance(b, (list, tuple)) and len(b) >= 5:
+        return {
+            "date": b[0],
+            "open": b[1],
+            "high": b[2],
+            "low": b[3],
+            "close": b[4],
+            "volume": b[5] if len(b) > 5 else None,
+            "tradeValue": b[6] if len(b) > 6 else None,
+        }
+    return None
+
+
+def recompute_verdicts_from_supabase(
+    *,
+    env_path: Path = DEFAULT_ENV,
+    scope: str = "tracked",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Recompute daily_pillar_verdicts directly from latest Supabase cache rows.
+
+    Reads latest `ticker_fundamentals_cache` (never overwrites it!), `idx_eod_bars_cache`
+    (decodes compact 8-element tuples!), `idx_ticker_master`, and `daily_bandar_intel`.
+    """
+    env = load_env_file(env_path)
+    sb_url = env["SUPABASE_URL"].rstrip("/")
+    sb_key = env["SUPABASE_SERVICE_ROLE_KEY"]
+    hdr = {
+        "apikey": sb_key,
+        "Authorization": f"Bearer {sb_key}",
+        "Content-Type": "application/json",
+    }
+
+    with httpx.Client(timeout=40.0) as client:
+        master = client.get(
+            f"{sb_url}/rest/v1/idx_ticker_master?select=ticker,sector&limit=2000",
+            headers=hdr,
+        ).json()
+        sector_by_ticker = {str(r["ticker"]).upper(): r.get("sector") for r in master}
+
+        bi_rows = client.get(
+            f"{sb_url}/rest/v1/daily_bandar_intel?select=ticker&limit=500",
+            headers=hdr,
+        ).json()
+        bi_tickers = {str(r["ticker"]).upper() for r in bi_rows}
+
+        # Paginate ticker_fundamentals_cache (ordered desc so first row per ticker is latest)
+        fund_map: dict[str, dict[str, Any]] = {}
+        start = 0
+        while True:
+            resp = client.get(
+                f"{sb_url}/rest/v1/ticker_fundamentals_cache?select=ticker,snap_date,source_provider,fundamentals_json,cash_flow_json&order=snap_date.desc",
+                headers={**hdr, "Range": f"{start}-{start + 999}"},
+            )
+            resp.raise_for_status()
+            chunk = resp.json()
+            for r in chunk:
+                tk = str(r["ticker"]).upper()
+                if tk not in fund_map:
+                    fund_map[tk] = {
+                        "snap_date": _clean_date(r.get("snap_date")),
+                        "source_provider": r.get("source_provider") or "max-trade",
+                        "fund": r.get("fundamentals_json") or {},
+                        "cf": r.get("cash_flow_json") or {},
+                    }
+            if len(chunk) < 1000:
+                break
+            start += 1000
+
+        target_tickers = sorted(
+            (set(sector_by_ticker.keys()) if scope == "all" else bi_tickers) & set(sector_by_ticker.keys())
+        )
+        verdict_rows: list[dict[str, Any]] = []
+        # Fetch EOD bars in chunks of 50 to avoid huge URLs
+        for i in range(0, len(target_tickers), 50):
+            batch_tk = target_tickers[i : i + 50]
+            eod_resp = client.get(
+                f"{sb_url}/rest/v1/idx_eod_bars_cache?select=ticker,latest_date,bars_json&ticker=in.({','.join(batch_tk)})",
+                headers=hdr,
+            )
+            eod_resp.raise_for_status()
+            for row in eod_resp.json():
+                ticker = str(row["ticker"]).upper()
+                latest_date = _clean_date(row.get("latest_date"))
+                norm_bars = [nb for b in (row.get("bars_json") or []) if (nb := normalize_eod_bar(b)) is not None]
+                if not norm_bars or not latest_date:
+                    continue
+                f_entry = fund_map.get(ticker)
+                for horizon in ("trading", "investasi"):
+                    tek_out = evaluate_teknikal_pillar(norm_bars, horizon=horizon, as_of_date=latest_date)
+                    verdict_rows.append(
+                        {
+                            "ticker": ticker,
+                            "as_of_date": latest_date,
+                            "horizon": horizon,
+                            "pillar": "teknikal",
+                            "rules_version": tek_out["rulesVersion"],
+                            "status": tek_out["status"],
+                            "rating": tek_out["rating"],
+                            "payload_json": tek_out,
+                        }
+                    )
+                    f_out = evaluate_fundamental_pillar(
+                        fundamentals=f_entry["fund"] if f_entry else None,
+                        cash_flow=f_entry["cf"] if f_entry else None,
+                        sector=sector_by_ticker.get(ticker),
+                        horizon=horizon,
+                        as_of_date=f_entry["snap_date"] if f_entry else None,
+                    )
+                    if f_entry and f_entry.get("source_provider"):
+                        f_out["source"]["provider"] = f_entry["source_provider"]
+                    verdict_rows.append(
+                        {
+                            "ticker": ticker,
+                            "as_of_date": latest_date,
+                            "horizon": horizon,
+                            "pillar": "fundamental",
+                            "rules_version": f_out["rulesVersion"],
+                            "status": f_out["status"],
+                            "rating": f_out["rating"],
+                            "payload_json": f_out,
+                        }
+                    )
+
+        fund_inv_stats: dict[str, int] = {}
+        tek_trd_stats: dict[str, int] = {}
+        for v in verdict_rows:
+            if v["pillar"] == "fundamental" and v["horizon"] == "investasi":
+                fund_inv_stats[v["status"]] = fund_inv_stats.get(v["status"], 0) + 1
+            if v["pillar"] == "teknikal" and v["horizon"] == "trading":
+                tek_trd_stats[v["status"]] = tek_trd_stats.get(v["status"], 0) + 1
+
+        if dry_run:
+            return {
+                "scope": scope,
+                "tickers": len(target_tickers),
+                "daily_pillar_verdicts": len(verdict_rows),
+                "fundamental_investasi_status": fund_inv_stats,
+                "teknikal_trading_status": tek_trd_stats,
+            }
+
+        written = upsert_batches(
+            client,
+            sb_url,
+            hdr,
+            "daily_pillar_verdicts",
+            verdict_rows,
+            "ticker,as_of_date,horizon,pillar,rules_version",
+        )
+        return {
+            "scope": scope,
+            "tickers": len(target_tickers),
+            "daily_pillar_verdicts": written,
+            "fundamental_investasi_status": fund_inv_stats,
+            "teknikal_trading_status": tek_trd_stats,
+        }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sync Modular 2x4 data into Supabase.")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--only-market-pulse", action="store_true")
     parser.add_argument("--only-bandar-l2", action="store_true")
+    parser.add_argument("--recompute-verdicts", action="store_true")
+    parser.add_argument("--verdict-scope", choices=["tracked", "all"], default="tracked")
     args = parser.parse_args()
+    if args.recompute_verdicts:
+        result = recompute_verdicts_from_supabase(scope=args.verdict_scope, dry_run=args.dry_run)
+        print(json.dumps({"ok": True, "dry_run": args.dry_run, "result": result}, indent=2))
+        return
     result = sync_modular_tables(
         dry_run=args.dry_run,
         only_market_pulse=args.only_market_pulse,

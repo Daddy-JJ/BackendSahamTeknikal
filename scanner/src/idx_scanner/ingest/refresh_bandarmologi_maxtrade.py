@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from idx_scanner.ingest.backfill_fundamentals_maxtrade import _call_maxtrade
-from idx_scanner.ingest.sync_modular_2x4 import DEFAULT_ENV, load_env_file, upsert_batches
+from idx_scanner.ingest.sync_modular_2x4 import DEFAULT_ENV, load_env_file, normalize_eod_bar, upsert_batches
 from idx_scanner.pillars.bandarmologi import classify_cost_zone
 from idx_scanner.shared.brokers import get_broker_category, get_broker_info, is_retail_proxy
 
@@ -50,12 +50,12 @@ def _extract_eod_lookup(bars_json: Any) -> dict[str, dict[str, float | None]]:
     out: dict[str, dict[str, float | None]] = {}
     if not isinstance(bars_json, list):
         return out
-    bars = [b for b in bars_json if isinstance(b, dict) and _clean_date(b.get("date") or b.get("d"))]
-    bars.sort(key=lambda b: str(b.get("date") or b.get("d")))
+    bars = [nb for b in bars_json if (nb := normalize_eod_bar(b)) is not None and _clean_date(nb.get("date"))]
+    bars.sort(key=lambda b: str(b["date"]))
     prev_close: float | None = None
     for b in bars:
-        d = _clean_date(b.get("date") or b.get("d"))
-        close_raw = b.get("close") if b.get("close") is not None else b.get("c")
+        d = _clean_date(b.get("date"))
+        close_raw = b.get("close")
         if not d or close_raw is None:
             continue
         try:
