@@ -22,18 +22,19 @@ backend/
 │   │   ├── pillars/
 │   │   │   ├── fundamental/                # Bank-aware Altman Z, Fair Value (no fake defaults), Rating A-D
 │   │   │   ├── teknikal/                   # Wilder ATR(14), SMA-EMA, fractal t-3, net R:R, bar sanitizer
-│   │   │   └── bandarmologi/               # flow_dominance (>=80% cov), position_21d (R1/MAX), microstructure_l2
+│   │   │   └── bandarmologi/               # flow_dominance (>=80% cov), position_21d (R1/MAX), microstructure_l2 (>=2 metrics & >=50% weight)
 │   │   ├── market_context/                 # 6-factor sentiment (>=4/6 cov), RRG quadrants, conglomerates
 │   │   ├── ingest/
-│   │   │   ├── sync_modular_2x4.py         # Idempotent upsert into modular 2x4 Supabase tables
+│   │   │   ├── sync_modular_2x4.py         # Idempotent upsert (--only-market-pulse / --only-bandar-l2 skip unused inputs & preserve kalenderMatrix)
+│   │   │   ├── backfill_fundamentals_maxtrade.py    # One-off polite backfill (936/936 master tickers via Max Trade MCP)
 │   │   │   ├── backfill_fundamentals_mesinsaham.py  # Cloud-standalone 10-day rolling queue (<=90 calls)
-│   │   │   └── backfill_company_names_yf.py         # Official PT Tbk names via yfinance
+│   │   │   └── backfill_company_names_yf.py         # Official PT Tbk names via yfinance (910/936 synced)
 │   │   ├── broker_flow.py                  # Uses shared.brokers + atomic buy/net cost pairing
 │   │   ├── daily_broker_flow_sync.py       # Guards truncated quadrant turnover
 │   │   ├── mcp_bulk_sync.py                # Nightly EOD / Dashboard / 3-Rule sync
 │   │   ├── smart_money.py                  # 3-factor scoring, contributors, breadth comparator
 │   │   └── technical_rules.py              # Delegates round_idx_tick to shared.tick_utils
-│   └── tests/                              # 34 passing pytest unit tests
+│   └── tests/                              # 36 passing pytest unit tests
 └── supabase/migrations/
     ├── 20261121_broker_flow_schema.sql     # Cleaned stale cron URL
     ├── 20261124_broker_flow_ticker_horizons.sql
@@ -65,15 +66,17 @@ backend/
 ```bash
 cd backend/scanner
 
-# Run all 34 quantitative & anti-mixup tests
+# Run all 36 quantitative & anti-mixup tests
 .venv/Scripts/python.exe -m pytest -q
 
 # Dry-run 10-day rolling fundamental queue
 .venv/Scripts/python.exe -m idx_scanner.ingest.backfill_fundamentals_mesinsaham --dry-run
 
-# Sync modular 2x4 snapshots & pillar verdicts into Supabase
+# Sync modular 2x4 snapshots & pillar verdicts into Supabase (supports --only-market-pulse / --only-bandar-l2)
 .venv/Scripts/python.exe -m idx_scanner.ingest.sync_modular_2x4
 
 # Fetch official PT Tbk company names via yfinance
 .venv/Scripts/python.exe -m idx_scanner.ingest.backfill_company_names_yf --limit 80 --pace 0.2
 ```
+
+> **Note:** `daily_bandar_intel.broker_pnl_json` currently holds compact Screener 21D metadata (`shortcut:` documented in `sync_modular_2x4.py` and `screener/route.ts`) to avoid a schema migration while Broker P/L is unused; split to `screener_meta_json` before enabling a Broker P/L writer.

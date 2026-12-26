@@ -32,6 +32,10 @@ def compute_pure_l2_sensing_score(
     if not components:
         return None
     total_w = sum(w for _, w in components)
+    # Coverage guard: require >=2 valid L2 inputs AND >=50% weight coverage
+    # (prevents 1-metric inflation like tick-only rows appearing as 90+ Strong Acc).
+    if len(components) < 2 or total_w < 0.50:
+        return None
     return round(sum(val * w for val, w in components) / total_w, 1)
 
 

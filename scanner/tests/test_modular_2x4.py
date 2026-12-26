@@ -118,6 +118,11 @@ def test_fundamental_bank_exclusion_and_no_fabrication():
 
 def test_bandarmologi_scenario_isolation_and_pure_l2_score():
     assert compute_pure_l2_sensing_score(obi5=None, obi10=None, spread_bps=None, tick_foreign_net_rp=None) is None
+    # Single-metric coverage guard: tick-only input must NOT inflate into a high score
+    assert compute_pure_l2_sensing_score(obi5=None, obi10=None, spread_bps=None, tick_foreign_net_rp=5e9) is None
+    # OBI5 (0.35) + tick (0.25) = 2 inputs & 0.60 weight -> valid pure L2 score
+    valid_2 = compute_pure_l2_sensing_score(obi5=0.4, obi10=None, spread_bps=None, tick_foreign_net_rp=5e9)
+    assert valid_2 is not None and 50 < valid_2 <= 100
     l2_score = compute_pure_l2_sensing_score(obi5=0.4, obi10=0.2, spread_bps=20, tick_foreign_net_rp=5e9)
     assert l2_score is not None and 50 < l2_score <= 100
 
@@ -208,3 +213,47 @@ def test_batch_a_regression_guards():
     dirty.append({"date": "2026-12-30", "open": 100, "high": 90, "low": 120, "close": 0})
     out_dirty = evaluate_teknikal_pillar(dirty, horizon="trading", as_of_date="2026-12-23")
     assert out_dirty["pillar"] == "teknikal"
+
+
+def test_build_kalender_matrix_uses_canonical_brokers_and_preserves_missing_days():
+    from idx_scanner.ingest.sync_modular_2x4 import build_kalender_matrix
+
+    sample = {
+        "meta": {"dataAsOf": "2026-12-22", "period": {"start": "2026-12-17", "end": "2026-12-22"}},
+        "dates": ["2026-12-17", "2026-12-18", "2026-12-21"],
+        "weeks": {"W7": ["2026-12-17", "2026-12-18"], "W8": ["2026-12-21"]},
+        "ihsg": {"2026-12-18": {"close": 5190.0, "chg": 0.4, "val": 10000.0}},
+        "tickers": {"BREN": {"close": {"2026-12-18": 2900}, "chg": {"2026-12-18": 1.2}, "chgPeriod": 5.0}},
+        "pairs": [
+            {"code": "NI-BREN", "broker": "NI", "ticker": "BREN", "origin": "LOKAL", "net24": 100, "flow": {"2026-12-18": 50.2}, "weekly": {"W7": 50}},
+            {"code": "BB-BREN", "broker": "BB", "ticker": "BREN", "origin": "BUMN", "net24": 20, "flow": {"2026-12-17": 10.0}, "weekly": {"W7": 10}},
+            {"code": "YP-BREN", "broker": "YP", "ticker": "BREN", "origin": "ASING", "net24": -5, "flow": {"2026-12-18": -5.0}, "weekly": {"W7": -5}},
+        ],
+    }
+    km = build_kalender_matrix(sample)
+    assert km is not None
+    assert km["dataAsOf"] == "2026-12-22"
+    assert km["brokerAsOf"] == "2026-12-18"
+    by_code = {p["code"]: p for p in km["pairs"]}
+    assert by_code["NI-BREN"]["brokerCategory"] == "bumn"
+    assert by_code["BB-BREN"]["brokerCategory"] == "local"
+    assert by_code["YP-BREN"]["brokerCategory"] == "foreign"
+    assert by_code["YP-BREN"]["isRetailApp"] is True
+    # Missing date 2026-12-21 must stay absent, never fabricated as 0
+    assert "2026-12-21" not in by_code["NI-BREN"]["flow"]
+
+
+def test_merge_market_pulse_preserves_existing_kalender_matrix():
+    from idx_scanner.ingest.sync_modular_2x4 import _merge_market_pulse_row
+
+    existing_km = {"brokerAsOf": "2026-12-18", "dataAsOf": "2026-12-22", "pairs": [{"code": "AK-ASII"}]}
+    merged = _merge_market_pulse_row(
+        {"dataAsOf": "2026-12-22", "tickDate": "2026-12-14", "foreignVsRetail": {"reading": ["ok"]}},
+        "2026-12-22",
+        kalender_matrix=None,
+        existing_fvd={"kalenderMatrix": existing_km},
+        existing_meta={"brokerCalendarDate": "2026-12-18", "eodCalendarDate": "2026-12-22"},
+    )
+    assert merged["foreign_vs_domestic_json"]["kalenderMatrix"] == existing_km
+    assert merged["source_meta"]["brokerCalendarDate"] == "2026-12-18"
+    assert merged["source_meta"]["eodCalendarDate"] == "2026-12-22"

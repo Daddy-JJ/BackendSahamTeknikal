@@ -19,6 +19,12 @@ import httpx
 from idx_scanner.pillars.bandarmologi import compute_pure_l2_sensing_score
 from idx_scanner.pillars.fundamental import classify_altman_zone, evaluate_fundamental_pillar
 from idx_scanner.pillars.teknikal import evaluate_teknikal_pillar
+from idx_scanner.shared.brokers import (
+    BROKER_DISCLAIMER,
+    get_broker_category,
+    get_broker_info,
+    is_retail_proxy,
+)
 
 DEFAULT_ENV = Path(__file__).resolve().parents[4] / ".env"
 DEFAULT_BANDAR_DIR = Path(r"D:\Saham2026\bandarmology-dashboard\data")
@@ -71,30 +77,183 @@ def _clean_date(val: Any) -> str | None:
     return s if len(s) == 10 and s[4] == "-" and s[7] == "-" else None
 
 
+def build_kalender_matrix(dashboard: dict[str, Any]) -> dict[str, Any] | None:
+    """Build canonical Kalender Flow matrix from dashboard.json.
+
+    Normalizes broker categories through the single shared brokers.idx.json registry
+    (CC/DX/NI/OD = bumn, BB/AZ/LG = local, YP/KK = foreign + isRetailApp=True).
+    Preserves missing daily cells (never fills missing days with 0).
+    """
+    raw_pairs = dashboard.get("pairs")
+    raw_dates = dashboard.get("dates")
+    if not isinstance(raw_pairs, list) or not isinstance(raw_dates, list) or not raw_pairs:
+        return None
+
+    meta = dashboard.get("meta") if isinstance(dashboard.get("meta"), dict) else {}
+    raw_tickers = dashboard.get("tickers") if isinstance(dashboard.get("tickers"), dict) else {}
+    dates = sorted({d for d in (_clean_date(x) for x in raw_dates) if d})
+    if not dates:
+        return None
+
+    pairs_out: list[dict[str, Any]] = []
+    needed_tickers: set[str] = set()
+    broker_dates: list[str] = []
+
+    for pair in raw_pairs:
+        if not isinstance(pair, dict):
+            continue
+        broker_code = str(pair.get("broker") or "").strip().upper()
+        ticker = str(pair.get("ticker") or "").strip().upper()
+        if not broker_code or not ticker:
+            continue
+        needed_tickers.add(ticker)
+        b_info = get_broker_info(broker_code)
+        b_cat = get_broker_category(broker_code)
+        raw_flow = pair.get("flow") if isinstance(pair.get("flow"), dict) else {}
+        flow_clean: dict[str, float] = {}
+        for dk, dv in raw_flow.items():
+            d_clean = _clean_date(dk)
+            if d_clean and dv is not None:
+                try:
+                    flow_clean[d_clean] = round(float(dv), 1)
+                    broker_dates.append(d_clean)
+                except (TypeError, ValueError):
+                    continue
+        score_raw = pair.get("score")
+        score_val = score_raw.get("score") if isinstance(score_raw, dict) else score_raw
+        pairs_out.append(
+            {
+                "code": str(pair.get("code") or f"{broker_code}-{ticker}"),
+                "broker": broker_code,
+                "brokerName": b_info["name"],
+                "brokerCategory": b_cat,
+                "isRetailApp": is_retail_proxy(broker_code),
+                "ticker": ticker,
+                "net24": pair.get("net24"),
+                "net66": pair.get("net66"),
+                "buyDays": pair.get("buyDays"),
+                "sellDays": pair.get("sellDays"),
+                "buyRatio": pair.get("buyRatio"),
+                "netCost": pair.get("netCost"),
+                "close": pair.get("close"),
+                "unreal": pair.get("unreal"),
+                "absorp": pair.get("absorp"),
+                "chgPeriod": pair.get("chgPeriod"),
+                "verdict": pair.get("verdict"),
+                "score": score_val,
+                "flow": flow_clean,
+                "weekly": pair.get("weekly") if isinstance(pair.get("weekly"), dict) else {},
+            }
+        )
+
+    if not pairs_out:
+        return None
+
+    tickers_out: dict[str, dict[str, Any]] = {}
+    for tk in sorted(needed_tickers):
+        tinfo = raw_tickers.get(tk) if isinstance(raw_tickers.get(tk), dict) else {}
+        chg_map = tinfo.get("chg") if isinstance(tinfo.get("chg"), dict) else {}
+        close_map = tinfo.get("close") if isinstance(tinfo.get("close"), dict) else {}
+        latest_close_date = max(close_map.keys()) if close_map else None
+        tickers_out[tk] = {
+            "chg": {d: chg_map[d] for d in dates if d in chg_map and chg_map[d] is not None},
+            "closeLatest": close_map.get(latest_close_date) if latest_close_date else None,
+            "closeDate": _clean_date(latest_close_date),
+            "chgPeriod": tinfo.get("chgPeriod"),
+        }
+
+    period = meta.get("period") if isinstance(meta.get("period"), dict) else None
+    eod_as_of = _clean_date(meta.get("dataAsOf") or (period or {}).get("end"))
+    broker_as_of = max(broker_dates) if broker_dates else None
+
+    return {
+        "schemaVersion": "kalender-1.0.0",
+        "unit": "Rp Miliar",
+        "dataAsOf": eod_as_of,
+        "brokerAsOf": broker_as_of,
+        "period": period,
+        "sampleNote": meta.get("sampleNote"),
+        "disclaimer": BROKER_DISCLAIMER,
+        "dates": dates,
+        "weeks": dashboard.get("weeks") if isinstance(dashboard.get("weeks"), dict) else {},
+        "ihsg": dashboard.get("ihsg") if isinstance(dashboard.get("ihsg"), dict) else {},
+        "tickers": tickers_out,
+        "pairs": pairs_out,
+    }
+
+
+def _merge_market_pulse_row(
+    mp: dict[str, Any],
+    mp_date: str,
+    kalender_matrix: dict[str, Any] | None,
+    existing_fvd: dict[str, Any] | None = None,
+    existing_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge Market Pulse with optional Kalender Flow matrix without silently wiping live data."""
+    fvd = dict(mp.get("foreignVsRetail") or {})
+    meta_out: dict[str, Any] = {
+        "tickDate": _clean_date(mp.get("tickDate")),
+        "orderbookDate": _clean_date(mp.get("orderbookDate")),
+        "brokerCalendarDate": None,
+        "eodCalendarDate": None,
+        "schemaVersion": mp.get("schemaVersion"),
+    }
+    if kalender_matrix is not None:
+        fvd["kalenderMatrix"] = kalender_matrix
+        meta_out["brokerCalendarDate"] = kalender_matrix.get("brokerAsOf")
+        meta_out["eodCalendarDate"] = kalender_matrix.get("dataAsOf")
+    elif isinstance(existing_fvd, dict) and existing_fvd.get("kalenderMatrix"):
+        fvd["kalenderMatrix"] = existing_fvd["kalenderMatrix"]
+        if isinstance(existing_meta, dict):
+            meta_out["brokerCalendarDate"] = existing_meta.get("brokerCalendarDate")
+            meta_out["eodCalendarDate"] = existing_meta.get("eodCalendarDate")
+    return {
+        "as_of_date": mp_date,
+        "sentiment_json": mp.get("sentiment"),
+        "liquidity_json": mp.get("liquidity"),
+        "foreign_vs_domestic_json": fvd,
+        "conglomerates_json": mp.get("conglomerates"),
+        "sector_trends_json": mp.get("sectors"),
+        "source_meta": meta_out,
+    }
+
+
 def sync_modular_tables(
     *,
     env_path: Path = DEFAULT_ENV,
     bandar_dir: Path = DEFAULT_BANDAR_DIR,
     dry_run: bool = False,
+    only_market_pulse: bool = False,
+    only_bandar_l2: bool = False,
 ) -> dict[str, int]:
+    if only_market_pulse and only_bandar_l2:
+        raise ValueError("Choose at most one of --only-market-pulse or --only-bandar-l2.")
+
     env = load_env_file(env_path)
     sb_url = env["SUPABASE_URL"].rstrip("/")
     sb_key = env["SUPABASE_SERVICE_ROLE_KEY"]
     hdr = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}", "Content-Type": "application/json"}
 
+    want_master = not only_market_pulse and not only_bandar_l2
+    want_fund = not only_market_pulse and not only_bandar_l2
+    want_bandar_l2 = not only_market_pulse
+    want_mp = not only_bandar_l2
+
     counts: dict[str, int] = {}
     with httpx.Client() as client:
-        # 1. Load master sectors from Supabase (for bank/financial Altman Z exclusion!)
-        master_resp = client.get(
-            f"{sb_url}/rest/v1/idx_ticker_master?select=ticker,sector&limit=2000",
-            headers=hdr,
-            timeout=30.0,
-        )
-        master_resp.raise_for_status()
-        sector_by_ticker = {
-            str(r["ticker"]).upper(): str(r.get("sector") or "")
-            for r in master_resp.json()
-        }
+        # 1. Load master sectors from Supabase only when computing fundamental/verdict rows
+        sector_by_ticker: dict[str, str] = {}
+        if want_master:
+            master_resp = client.get(
+                f"{sb_url}/rest/v1/idx_ticker_master?select=ticker,sector&limit=2000",
+                headers=hdr,
+                timeout=30.0,
+            )
+            master_resp.raise_for_status()
+            sector_by_ticker = {
+                str(r["ticker"]).upper(): str(r.get("sector") or "")
+                for r in master_resp.json()
+            }
 
         fund_rows: list[dict[str, Any]] = []
         fund_map: dict[str, dict[str, Any]] = {}
@@ -104,7 +263,7 @@ def sync_modular_tables(
 
         # 2. Load real Fundamentals / Cash Flow / Dividends from mcp_store.json
         mcp_path = bandar_dir / "raw" / "mcp_store.json"
-        if mcp_path.is_file():
+        if want_fund and mcp_path.is_file():
             store = json.loads(mcp_path.read_text(encoding="utf-8"))
             for sym, tdata in (store.get("tickers") or {}).items():
                 fund = tdata.get("fundamentals")
@@ -136,7 +295,7 @@ def sync_modular_tables(
 
         # 3. Load real Layer 2 (Order Book + Tick OFI) from radar.json
         radar_path = bandar_dir / "radar.json"
-        if radar_path.is_file():
+        if want_bandar_l2 and radar_path.is_file():
             radar = json.loads(radar_path.read_text(encoding="utf-8"))
             r_src = radar.get("sources") or {}
             ob_date = _clean_date(r_src.get("orderbookDate"))
@@ -177,7 +336,7 @@ def sync_modular_tables(
         # 4. Load real Bandarmologi 21D intel from bandar_intel.json (map bootstrap -> histori_singkat)
         bi_path = bandar_dir / "bandar_intel.json"
         bi_tickers: set[str] = set()
-        if bi_path.is_file():
+        if want_bandar_l2 and bi_path.is_file():
             bi = json.loads(bi_path.read_text(encoding="utf-8"))
             rules_ver = str(bi.get("rulesVersion") or "bandar-2.0.0")
             for item in bi.get("items") or []:
@@ -189,47 +348,92 @@ def sync_modular_tables(
                 raw_status = str(item.get("status") or "").lower()
                 hist_status = "mature" if raw_status == "ok" else ("no_data" if raw_status == "no_data" else "histori_singkat")
                 camp = item.get("campaign") or {}
+                def _norm_broker_obj(raw_b: Any) -> dict[str, Any] | None:
+                    if not isinstance(raw_b, dict) or not raw_b.get("brokerCode"):
+                        return None
+                    code = str(raw_b["brokerCode"]).strip().upper()
+                    info = get_broker_info(code)
+                    return {
+                        **raw_b,
+                        "brokerCode": code,
+                        "brokerName": info["name"],
+                        "brokerCategory": get_broker_category(code),
+                        "isRetailApp": is_retail_proxy(code),
+                    }
+                norm_leader = _norm_broker_obj(camp.get("leader"))
+                norm_candidate = _norm_broker_obj(camp.get("leaderCandidate"))
+                pos_ctx = item.get("positionContext") or {}
+                fp = item.get("flowPulse") or {}
+                screener_meta = {
+                    "schemaVersion": "screener-meta-1.0.0",
+                    "observedFlowSessions": item.get("observedFlowSessions"),
+                    "lastClose": item.get("lastClose"),
+                    "inLq45": bool(item.get("inLq45")),
+                    "inCore15": bool(item.get("inCore15")),
+                    "windowsIdr": fp.get("windowsIdr") or {},
+                    "phaseLabelId": fp.get("phaseLabelId"),
+                    "costGapPct": pos_ctx.get("costGapPct"),
+                    "underwater": pos_ctx.get("underwater"),
+                    "extendedAboveCost": pos_ctx.get("extendedAboveCost"),
+                    "leaderLotShare": pos_ctx.get("leaderLotShare"),
+                    "netToGrossPurity": pos_ctx.get("netToGrossPurity"),
+                    "presets": item.get("presets") or [],
+                    "flagDescriptions": (item.get("flagDescriptions") or [])[:4],
+                    "rawStatus": raw_status,
+                }
+                # shortcut: storing Screener 21D metadata in broker_pnl_json avoids a SQL
+                # migration while Broker P/L is unused. Move to screener_meta_json before
+                # enabling a Broker P/L writer so the two payloads never overwrite each other.
                 bi_rows.append(
                     {
                         "ticker": ticker,
                         "as_of_date": as_of,
                         "rules_version": rules_ver,
                         "history_status": hist_status,
-                        "leader_json": camp.get("leader"),
-                        "leader_candidate_json": camp.get("leaderCandidate"),
+                        "leader_json": norm_leader,
+                        "leader_candidate_json": norm_candidate,
                         "net_tilt_json": item.get("recentStrength") or item.get("brokerStrength"),
-                        "flow_pulse_phase": (item.get("flowPulse") or {}).get("phase"),
-                        "cost_zone": (item.get("positionContext") or {}).get("costZone"),
+                        "flow_pulse_phase": fp.get("phase"),
+                        "cost_zone": pos_ctx.get("costZone"),
                         "projection_scenario_only": item.get("projection"),
                         "flags": item.get("flags") or [],
-                        "broker_pnl_json": None,
+                        "broker_pnl_json": screener_meta,
                     }
                 )
 
-        # 5. Load real Market Pulse from market_pulse.json
-        mp_path = bandar_dir / "market_pulse.json"
-        if mp_path.is_file():
-            mp = json.loads(mp_path.read_text(encoding="utf-8"))
-            mp_date = _clean_date(mp.get("dataAsOf"))
-            if mp_date:
-                mp_rows.append(
-                    {
-                        "as_of_date": mp_date,
-                        "sentiment_json": mp.get("sentiment"),
-                        "liquidity_json": mp.get("liquidity"),
-                        "foreign_vs_domestic_json": mp.get("foreignVsRetail"),
-                        "conglomerates_json": mp.get("conglomerates"),
-                        "sector_trends_json": mp.get("sectors"),
-                        "source_meta": {
-                            "tickDate": _clean_date(mp.get("tickDate")),
-                            "orderbookDate": _clean_date(mp.get("orderbookDate")),
-                            "schemaVersion": mp.get("schemaVersion"),
-                        },
-                    }
-                )
+        # 5. Load real Market Pulse from market_pulse.json + canonical Kalender Flow matrix from dashboard.json
+        if want_mp:
+            kalender_matrix: dict[str, Any] | None = None
+            dash_path = bandar_dir / "dashboard.json"
+            if dash_path.is_file():
+                kalender_matrix = build_kalender_matrix(json.loads(dash_path.read_text(encoding="utf-8")))
+
+            mp_path = bandar_dir / "market_pulse.json"
+            if mp_path.is_file():
+                mp = json.loads(mp_path.read_text(encoding="utf-8"))
+                mp_date = _clean_date(mp.get("dataAsOf"))
+                if mp_date:
+                    existing_fvd: dict[str, Any] | None = None
+                    existing_meta: dict[str, Any] | None = None
+                    if kalender_matrix is None:
+                        prev_resp = client.get(
+                            f"{sb_url}/rest/v1/market_pulse_snapshots?select=foreign_vs_domestic_json,source_meta&as_of_date=eq.{mp_date}&limit=1",
+                            headers=hdr,
+                            timeout=20.0,
+                        )
+                        if prev_resp.status_code == 200 and prev_resp.json():
+                            prev_row = prev_resp.json()[0]
+                            existing_fvd = prev_row.get("foreign_vs_domestic_json")
+                            existing_meta = prev_row.get("source_meta")
+                            print(
+                                f"WARNING: dashboard.json missing/empty — preserving existing kalenderMatrix for {mp_date}."
+                            )
+                    mp_rows.append(
+                        _merge_market_pulse_row(mp, mp_date, kalender_matrix, existing_fvd, existing_meta)
+                    )
 
         # 6. Compute REAL normalized pillar verdicts (Trading & Investasi) from Supabase EOD cache
-        target_tickers = sorted((bi_tickers | set(fund_map.keys())) & set(sector_by_ticker.keys()))
+        target_tickers = [] if (only_market_pulse or only_bandar_l2) else sorted((bi_tickers | set(fund_map.keys())) & set(sector_by_ticker.keys()))
         verdict_rows: list[dict[str, Any]] = []
         if target_tickers:
             ticker_list = ",".join(target_tickers)
@@ -302,6 +506,21 @@ def sync_modular_tables(
                 "daily_pillar_verdicts": len(verdict_rows),
             }
 
+        if only_market_pulse:
+            counts["market_pulse_snapshots"] = upsert_batches(
+                client, sb_url, hdr, "market_pulse_snapshots", mp_rows, "as_of_date"
+            )
+            return counts
+
+        if only_bandar_l2:
+            counts["daily_layer2_snapshots"] = upsert_batches(
+                client, sb_url, hdr, "daily_layer2_snapshots", l2_rows, "ticker,trade_date,slot"
+            )
+            counts["daily_bandar_intel"] = upsert_batches(
+                client, sb_url, hdr, "daily_bandar_intel", bi_rows, "ticker,as_of_date,rules_version"
+            )
+            return counts
+
         counts["ticker_fundamentals_cache"] = upsert_batches(
             client, sb_url, hdr, "ticker_fundamentals_cache", fund_rows, "ticker,snap_date"
         )
@@ -324,8 +543,14 @@ def sync_modular_tables(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sync Modular 2x4 data into Supabase.")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--only-market-pulse", action="store_true")
+    parser.add_argument("--only-bandar-l2", action="store_true")
     args = parser.parse_args()
-    result = sync_modular_tables(dry_run=args.dry_run)
+    result = sync_modular_tables(
+        dry_run=args.dry_run,
+        only_market_pulse=args.only_market_pulse,
+        only_bandar_l2=args.only_bandar_l2,
+    )
     print(json.dumps({"ok": True, "dry_run": args.dry_run, "counts": result}, indent=2))
 
 
